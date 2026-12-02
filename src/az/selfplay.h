@@ -38,6 +38,8 @@ struct GameRecord {
   float moveTempEarly = 1.f, moveTempLate = 1.f, moveTempHalflife = 100.f;
   float materialBlend = 0.f, materialScale = 0.05f;  // MctsConfig's material bonus
   float capturePrior = 0.f;                          // and capture prior boost
+  float adjudicateLead = 0.f;  // material adjudication (SelfplayConfig)
+  int adjudicatePlies = 0;
   float rootPolicyTemperature = 1.f;
   float fullSearchProb = 1.f;
   int fastSims = 32;
@@ -56,11 +58,18 @@ struct GameRecord {
   std::vector<int> material;
   std::vector<Sample> samples;
   int result = 0;  // 1 = sente wins, -1 = gote wins, 0 = draw
-  std::string reason;  // royals | nomoves | repetition | perpetual | plycap
+  std::string reason;  // royals | nomoves | repetition | perpetual | material | plycap
 };
 
 struct SelfplayConfig {
   int sims = 200;
+  // Material adjudication (training wheels for the value target): the game
+  // ends as a win for the side ahead ("material") once it has led by at
+  // least adjudicateLead of one army (dai::armyValue()) in adjudicatePlies
+  // consecutive positions. Games otherwise drift to the ply cap and get only
+  // a partial material score. 0 = off (the default).
+  float adjudicateLead = 0.f;
+  int adjudicatePlies = 50;
   int batchSize = 16;
   int tempPlies = 20;  // -1 samples throughout; otherwise sample this many plies
   // Move temperature of the sampled plies (KataGo-style decay): the visit

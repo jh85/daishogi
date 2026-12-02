@@ -506,6 +506,30 @@ child's value, but a capture with a 1% prior is barely visited in 128
 simulations (32 on three moves in four). The prior boost lets the search try
 the winning captures, and the blend then confirms them.
 
+### Material adjudication
+
+`--adjudicate-lead F --adjudicate-plies N` (selfplay, `run_loop.py`;
+`SelfplayConfig::adjudicateLead`, off by default): a game ends as a win for
+the side ahead ("material") once it has led by at least F of one army in N
+consecutive positions. Training wheels for the value target: otherwise most
+games drift to the ply cap with a partial material score.
+
+Choosing F and N on run5_wheels' games of iterations 341-380 (2,560 games,
+191 decided by royal capture): the share of games the rule would end, the
+ply, and how often the side ahead was the eventual winner.
+
+| lead / positions | ended | at ply | right (royal-capture games) | still ahead at the cap (capped games) |
+|---|---|---|---|---|
+| 10% / 50 | 60% | 814 | 81% | 85% |
+| 15% / 50 | 30% | 922 | 89% | 93% |
+| 20% / 50 | 12% | 984 | 96% | 99% |
+| 25% / 50 | 5.5% | 1,052 | 100% | 100% |
+| 33% / 50 | 1.9% | 1,134 | 100% | 100% |
+
+20% / 50 is the test setting (`run5_wheels_e`, run5_wheels from iteration
+384): in its first iteration 10 of 64 games ended by adjudication and 7 by
+royal capture (27% decided, against about 8% on the main line).
+
 ## Open points
 
 1. **Value generalization.** run4's value head does not yet beat a

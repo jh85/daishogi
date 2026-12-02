@@ -57,6 +57,24 @@ def wheels_at(a, it):
     return a.material_blend * f, a.capture_prior * f
 
 
+def common_selfplay_options(a):
+    """Self-play options shared by the static and the --dynamic-games paths:
+    the mate solver, move temperature and material adjudication."""
+    out = (f" --mate-nodes {a.mate_nodes} --probe-depth {a.probe_depth}"
+           f" --probe-nodes {a.probe_nodes}")
+    if (a.move_temp_early, a.move_temp_late) != (1.0, 1.0):
+        out += (f" --move-temp-early {a.move_temp_early} --move-temp-late {a.move_temp_late}"
+                f" --move-temp-halflife {a.move_temp_halflife}")
+    return out + adjudication_options(a)
+
+
+def adjudication_options(a):
+    """The selfplay command's material adjudication options ("" when off)."""
+    if a.adjudicate_lead <= 0:
+        return ""
+    return f" --adjudicate-lead {a.adjudicate_lead:.6g} --adjudicate-plies {a.adjudicate_plies}"
+
+
 def wheels_options(a, blend, prior):
     """Self-play options for the given wheels; empty once both are 0."""
     out = ""
@@ -125,6 +143,12 @@ def main():
     ap.add_argument("--capture-prior", type=float, default=0.0,
                     help="self-play search: share of each node's prior moved to captures that "
                          "win material after the exchange (MctsConfig::capturePrior); 0 = off")
+    ap.add_argument("--adjudicate-lead", type=float, default=0.0,
+                    help="self-play: end a game as a win for the side ahead once it leads by "
+                         "this share of one army for --adjudicate-plies positions "
+                         "(SelfplayConfig::adjudicateLead); 0 = off")
+    ap.add_argument("--adjudicate-plies", type=int, default=50,
+                    help="consecutive positions the --adjudicate-lead lead must last")
     ap.add_argument("--wheels-taper-start", type=int, default=None,
                     help="iteration from which --material-blend and --capture-prior decrease "
                          "linearly to 0 (default: constant)")
@@ -183,6 +207,8 @@ def main():
         ap.error("--material-blend must be in [0, 1] and --material-blend-scale positive")
     if not 0 <= a.capture_prior <= 1:
         ap.error("--capture-prior must be in [0, 1]")
+    if not 0 <= a.adjudicate_lead < 1 or a.adjudicate_plies < 1:
+        ap.error("--adjudicate-lead must be in [0, 1) and --adjudicate-plies positive")
     if a.wheels_taper_start is not None and a.wheels_taper_iters <= 0:
         ap.error("--wheels-taper-start needs a positive --wheels-taper-iters")
     if a.temp_plies < -1:
@@ -254,11 +280,7 @@ def main():
                 it0 = int(existing[-1].stem.split("_")[1]) + 1
             say(f"[loop] resuming {current} at iter {it0}")
 
-        mate = (f" --mate-nodes {a.mate_nodes} --probe-depth {a.probe_depth}"
-                f" --probe-nodes {a.probe_nodes}")
-        if (a.move_temp_early, a.move_temp_late) != (1.0, 1.0):
-            mate += (f" --move-temp-early {a.move_temp_early} --move-temp-late {a.move_temp_late}"
-                     f" --move-temp-halflife {a.move_temp_halflife}")
+        mate = common_selfplay_options(a)  # both self-play paths (static and --dynamic-games)
         for it in range(it0, it0 + a.iterations):
             if a.stop_file and Path(a.stop_file).exists():
                 say("[loop] stopped at completed iteration boundary")

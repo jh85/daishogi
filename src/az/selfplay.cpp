@@ -117,6 +117,11 @@ GameRecord playGame(const std::string& initialSfen, const SelfplayConfig& cfg,
   rec.materialBlend = cfg.mcts.materialBlend;
   rec.materialScale = cfg.mcts.materialScale;
   rec.capturePrior = cfg.mcts.capturePrior;
+  rec.adjudicateLead = cfg.adjudicateLead;
+  rec.adjudicatePlies = cfg.adjudicatePlies;
+  const int leadNeeded =
+      static_cast<int>(std::ceil(cfg.adjudicateLead * static_cast<float>(dai::armyValue())));
+  int leadSide = 0, leadRun = 0;  // who leads by leadNeeded, for how many positions
   rec.rootPolicyTemperature = cfg.mcts.rootPolicyTemperature;
   rec.fullSearchProb = cfg.fullSearchProb;
   rec.fastSims = cfg.fastSims;
@@ -146,6 +151,17 @@ GameRecord playGame(const std::string& initialSfen, const SelfplayConfig& cfg,
                    : st.outcome == dai::Outcome::GoteWins ? -1
                                                           : 0;
       break;
+    }
+    if (cfg.adjudicateLead > 0.f) {
+      const int b = rec.material.back();
+      const int side = b >= leadNeeded ? 1 : b <= -leadNeeded ? -1 : 0;
+      leadRun = side == 0 ? 0 : side == leadSide ? leadRun + 1 : 1;
+      leadSide = side;
+      if (leadRun >= cfg.adjudicatePlies) {
+        rec.reason = "material";
+        rec.result = side;
+        break;
+      }
     }
     if (plies >= cfg.mcts.maxPlyCap) {
       rec.reason = "plycap";
@@ -215,6 +231,8 @@ void writeGameRecord(const GameRecord& rec, const std::string& path) {
     << ",\"late\":" << rec.moveTempLate << ",\"halflife\":" << rec.moveTempHalflife << "}"
     << ",\"material_blend\":{\"lambda\":" << rec.materialBlend
     << ",\"scale\":" << rec.materialScale << "},\"capture_prior\":" << rec.capturePrior
+    << ",\"adjudication\":{\"lead\":" << rec.adjudicateLead << ",\"plies\":" << rec.adjudicatePlies
+    << "}"
     << ",\"root_policy_temperature\":" << rec.rootPolicyTemperature
     << ",\"full_search_prob\":" << rec.fullSearchProb << ",\"fast_sims\":" << rec.fastSims
     << ",\"mate_nodes\":" << rec.mateNodes << ",\"probe_depth\":" << rec.probeDepth
