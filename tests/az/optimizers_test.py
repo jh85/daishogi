@@ -7,7 +7,7 @@ import sys
 import unittest
 import torch
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'az'))
-from model import DaiNet
+from model import AUX_PREFIXES,DaiNet
 from optimizers import Optimizers,partition_parameters
 
 torch.set_num_threads(1)
@@ -31,7 +31,7 @@ class OptimizerTest(unittest.TestCase):
         self.assertEqual(len(matrices),4)
         self.assertEqual(len(hybrid.muon.state),0)
         for n,p in aux:
-            if n.startswith(('mpool.','mfc.')):  # the material head: unused here, no moments
+            if n.startswith(AUX_PREFIXES):  # training-only heads: unused here, no moments
                 self.assertNotIn(p,old.state);continue
             for k in ['step','exp_avg','exp_avg_sq']:
                 torch.testing.assert_close(hybrid.adamw.state[p][k],old.state[p][k],rtol=0,atol=0)

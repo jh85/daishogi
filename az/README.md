@@ -506,6 +506,46 @@ child's value, but a capture with a 1% prior is barely visited in 128
 simulations (32 on three moves in four). The prior boost lets the search try
 the winning captures, and the blend then confirms them.
 
+### KataGo-style auxiliary heads (experiment)
+
+Two training-only heads, off by default (`train.py` / `run_loop.py`
+`--short-term-weight`, `--soft-policy-weight`, `--soft-policy-temp`); the
+search never reads them and older checkpoints load without them:
+
+- **Short-term value** (KataGo's short-term value targets): three tanh
+  outputs predicting the search's root value averaged over the next ~16 / 64
+  / 256 plies, `(1 - l) * sum l^(t - ply) v(t)` with `l = 1 - 1/H`. Root
+  values exist only at full-search plies, so each stands for the plies up
+  to the next; the weight past the game's end goes to the final result (the
+  material score for capped games). Every self-play row trains it:
+  unlike the game result, the target differs from position to position.
+- **Soft policy** (KataGo's auxiliary soft policy target): a second policy
+  head trained on the visit distribution raised to 1/T, T = 4.
+
+Offline test (`az/data/st_exp`): run5_wheels' checkpoint 306 trained 9,600
+steps on a fixed window of its games up to iteration 346, scored on
+iterations 347-353 (unseen):
+
+| arm | value CE (guess 0.813) | decisive win-vs-loss | capped value CE (guess 0.772) | capped correlation | policy CE |
+|---|---|---|---|---|---|
+| baseline | 0.799 | 0.701 | 0.763 | 0.45 | 4.065 |
+| baseline, other batches | 0.816 | 0.674 | 0.780 | 0.42 | 4.065 |
+| + short-term head | 0.795 | 0.695 | 0.759 | 0.47 | 4.065 |
+| + short-term + soft policy (weight 8) | 0.776 | 0.627 | 0.743 | 0.48 | 4.068 |
+
+The two baselines differ by 0.017 from the batch order alone, so the gain of
+the combination (0.015-0.023 at 4,800 and 9,600 steps) is about the noise
+level. The short-term head itself generalizes well: on the unseen games its
+256-ply prediction correlates 0.84 with the target, at a fifth of the
+constant guess's error, against 0.45 for the main value head on capped
+games.
+
+Self-play copy `run5_wheels_d` (run5_wheels from iteration 360, short-term
+weight 1, soft policy weight 2): at iteration 380, scored on the same
+games, its value head is within 0.005 of the main line's. Scored on each
+run's own games it looked 0.05 better: the games differ in difficulty, so
+compare runs on the same games.
+
 ## Open points
 
 1. **Value generalization.** run4's value head does not yet beat a

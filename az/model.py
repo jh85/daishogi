@@ -11,6 +11,12 @@ Ported from ../chushogi (az/model.py, commit d578c81), resized for the
   - material head (training only): pooled -> tanh scalar, the short-horizon
     material change (az/material.py change_target). An auxiliary target in
     the KataGo sense: it shapes the trunk; the search never reads it.
+  - short-term value head (training only): pooled -> tanh x 3, the search's
+    root value averaged over the next ~16 / 64 / 256 plies (KataGo's
+    short-term value targets; az/buffer.py short_term_targets).
+  - soft policy head (training only): a second from-to / double-move policy
+    trained on the visit distribution raised to 1/T, T = 4 (KataGo's
+    auxiliary soft policy target).
 
 Policy layout (115,650): [from-to 50,625 | from-to-promote 50,625 |
 double-move 14,400], matching src/az/encode.cpp.
@@ -27,6 +33,7 @@ PACKED_BYTES = (BINARY_PLANES * BOARD + 7) // 8   # 3,179
 POLICY_MOVE = BOARD * BOARD
 POLICY_DOUBLE = BOARD * 64
 POLICY_SIZE = 2 * POLICY_MOVE + POLICY_DOUBLE     # 115,650
+SHORT_TERM_HEADS = 3                              # horizons, az/buffer.py
 
 
 class Block(nn.Module):
@@ -65,41 +72,76 @@ class DaiNet(nn.Module):
         self.mpool = nn.Linear(d_model, 4)
         self.mfc = nn.Sequential(nn.Linear(4 * BOARD, 128), nn.GELU(),
                                  nn.Linear(128, 1))
+        self.tpool = nn.Linear(d_model, 4)
+        self.tfc = nn.Sequential(nn.Linear(4 * BOARD, 128), nn.GELU(),
+                                 nn.Linear(128, SHORT_TERM_HEADS))
+        self.sq1 = nn.Linear(d_model, 64)
+        self.sk1 = nn.Linear(d_model, 64)
+        self.sq2 = nn.Linear(d_model, 64)
+        self.sk2 = nn.Linear(d_model, 64)
+        self.sdbl = nn.Sequential(nn.Linear(d_model, 128), nn.GELU(),
+                                  nn.Linear(128, 64))
 
-    def forward(self, planes, material=False):
-        """planes: (B, 114, 15, 15) -> (policy logits (B, 115650), wdl (B, 3)),
-        plus the material head's (B,) prediction in (-1, 1) if `material`."""
+    def _trunk(self, planes):
         b = planes.shape[0]
         x = planes.reshape(b, NUM_PLANES, BOARD).permute(0, 2, 1)  # B,225,114
         x = self.embed(x) + self.pos
         for blk in self.trunk:
             x = blk(x)
-        x = self.norm(x)
-        m1 = torch.matmul(self.q1(x), self.k1(x).transpose(1, 2))  # B,225,225
-        m2 = torch.matmul(self.q2(x), self.k2(x).transpose(1, 2))
-        dbl = self.dbl(x)                                          # B,225,64
-        policy = torch.cat([m1.reshape(b, -1), m2.reshape(b, -1),
-                            dbl.reshape(b, -1)], dim=1)
-        v = self.vpool(x).reshape(b, 8 * BOARD)
-        wdl = self.vfc(v)
+        return self.norm(x)
+
+    @staticmethod
+    def _policy(x, q1, k1, q2, k2, dbl):
+        b = x.shape[0]
+        m1 = torch.matmul(q1(x), k1(x).transpose(1, 2))            # B,225,225
+        m2 = torch.matmul(q2(x), k2(x).transpose(1, 2))
+        return torch.cat([m1.reshape(b, -1), m2.reshape(b, -1),
+                          dbl(x).reshape(b, -1)], dim=1)
+
+    def _material(self, x):
+        b = x.shape[0]
+        return torch.tanh(self.mfc(self.mpool(x).reshape(b, 4 * BOARD))).squeeze(1)
+
+    def forward(self, planes, material=False):
+        """planes: (B, 114, 15, 15) -> (policy logits (B, 115650), wdl (B, 3)),
+        plus the material head's (B,) prediction in (-1, 1) if `material`."""
+        b = planes.shape[0]
+        x = self._trunk(planes)
+        policy = self._policy(x, self.q1, self.k1, self.q2, self.k2, self.dbl)
+        wdl = self.vfc(self.vpool(x).reshape(b, 8 * BOARD))
         if material:
-            m = torch.tanh(self.mfc(self.mpool(x).reshape(b, 4 * BOARD))).squeeze(1)
-            return policy, wdl, m
+            return policy, wdl, self._material(x)
         return policy, wdl
 
+    def forward_aux(self, planes, soft_policy=True):
+        """Training: (policy, wdl, material (B,), short-term values (B, 3) in
+        (-1, 1), soft-policy logits (B, 115650) or None)."""
+        b = planes.shape[0]
+        x = self._trunk(planes)
+        policy = self._policy(x, self.q1, self.k1, self.q2, self.k2, self.dbl)
+        wdl = self.vfc(self.vpool(x).reshape(b, 8 * BOARD))
+        st = torch.tanh(self.tfc(self.tpool(x).reshape(b, 4 * BOARD)))
+        soft = (self._policy(x, self.sq1, self.sk1, self.sq2, self.sk2, self.sdbl)
+                if soft_policy else None)
+        return policy, wdl, self._material(x), st, soft
 
-AUX_PREFIXES = ("mpool.", "mfc.")
+
+MATERIAL_PREFIXES = ("mpool.", "mfc.")
+SHORT_TERM_PREFIXES = ("tpool.", "tfc.")
+SOFT_POLICY_PREFIXES = ("sq1.", "sk1.", "sq2.", "sk2.", "sdbl.")
+AUX_PREFIXES = MATERIAL_PREFIXES + SHORT_TERM_PREFIXES + SOFT_POLICY_PREFIXES
 
 
 def load_weights(net, state_dict):
-    """Load a checkpoint's weights. Checkpoints from before the material head
-    lack its weights; those keep their fresh initialization.
+    """Load a checkpoint's weights. Checkpoints from before an auxiliary
+    (training-only) head lack its weights; those keep their fresh
+    initialization.
     -> True if the material head was in the checkpoint (i.e. trained)."""
     missing, unexpected = net.load_state_dict(state_dict, strict=False)
     bad = [k for k in missing if not k.startswith(AUX_PREFIXES)]
     if bad or unexpected:
         raise RuntimeError(f"checkpoint mismatch: missing {bad}, unexpected {unexpected}")
-    return not missing
+    return not any(k.startswith(MATERIAL_PREFIXES) for k in missing)
 
 
 def net_config(state):

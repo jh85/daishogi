@@ -20,12 +20,45 @@ import numpy as np
 import material as MT
 import model as M
 
+SHORT_TERM_HORIZONS = (16, 64, 256)   # plies; one per model.SHORT_TERM_HEADS
+
+
+def short_term_targets(samples, length, final_sente, horizons=SHORT_TERM_HORIZONS):
+    """KataGo's short-term value targets for one game: per sample, the
+    search's root value (rootq) averaged over the following plies with
+    exponential weights of mean horizon H, (1 - l) * sum_t l^(t - ply) v(t),
+    l = 1 - 1/H. Root values are only known at the recorded (full-search)
+    plies, so each one stands for the plies up to the next; the weight
+    beyond the game's end goes to the final result.
+
+    samples: the record's samples (ply ascending); length: the game's plies;
+    final_sente: sente's final score in [0, 1].
+    -> (len(samples), len(horizons)) float32 targets in [-1, 1], the side
+    to move's view (2 * score - 1)."""
+    n = len(samples)
+    out = np.zeros((n, len(horizons)), dtype=np.float32)
+    if n == 0:
+        return out
+    ply = np.array([s["ply"] for s in samples], dtype=np.float64)
+    stm = np.array([s.get("stm", 0) for s in samples])
+    q = np.array([s["rootq"] for s in samples], dtype=np.float64)
+    v = np.where(stm == 0, q, 1.0 - q)                  # sente's view
+    nxt = np.append(ply[1:], max(float(length), ply[-1]))
+    for h, H in enumerate(horizons):
+        lam = 1.0 - 1.0 / H
+        t = final_sente
+        for i in range(n - 1, -1, -1):
+            keep = lam ** (nxt[i] - ply[i])
+            t = (1.0 - keep) * v[i] + keep * t
+            out[i, h] = t if stm[i] == 0 else 1.0 - t
+    return 2.0 * out - 1.0
+
 
 class Buffer:
     def __init__(self, games_dirs, max_positions=1_000_000, skip_plies=4,
                  sample_fraction=1.0, cap_score_max=0.0,
                  cap_score_scale=MT.DEFAULT_SCALE, material_horizon=0,
-                 material_scale=MT.DEFAULT_CHANGE_SCALE):
+                 material_scale=MT.DEFAULT_CHANGE_SCALE, short_term=False):
         """sample_fraction < 1 keeps that share of each game's positions,
         chosen by a hash of (file, ply) so the choice is stable across
         reloads. A game's ~1,000 positions share one result; training on all
@@ -39,7 +72,11 @@ class Buffer:
         material_horizon > 0 gives each position a short-horizon material
         target (material.change_target, for the auxiliary material head):
         the material change over the next material_horizon plies. Records
-        without a "material" list (older ones, puzzles) get nan."""
+        without a "material" list (older ones, puzzles) get nan.
+
+        short_term gives each position the short-term value targets
+        (short_term_targets; capped games end at their material score when
+        cap_score_max > 0, else a draw). Records without rootq get nan."""
         if max_positions <= 0:
             raise ValueError("max_positions must be positive")
         if not 0 < sample_fraction <= 1:
@@ -55,6 +92,8 @@ class Buffer:
         self.cap_t = []       # material score (stm view) of capped games, else nan
         self.wdl = []         # explicit [win, draw, loss] target (puzzle records), else nan
         self.mat_t = []       # short-horizon material target (stm view), else nan
+        self.st_t = []        # short-term value targets (stm view, [-1, 1]), else nan
+        nan_st = np.full(len(SHORT_TERM_HORIZONS), np.nan, dtype=np.float32)
         armies = {}
         self.cap_score_max = cap_score_max
         files = []
@@ -78,7 +117,15 @@ class Buffer:
                 init = rec["initial"]
                 if init not in armies:
                     armies[init] = MT.material(init)[0]
-            for smp in reversed(rec["samples"]):
+            st_rows = None
+            if short_term and rec["samples"] and all("rootq" in x for x in rec["samples"]):
+                first = rec["samples"][0]
+                z_sente = first["z"] if first.get("stm", 0) == 0 else 1.0 - first["z"]
+                if not np.isnan(t_sente):
+                    z_sente = 0.5 + 0.5 * t_sente
+                st_rows = short_term_targets(rec["samples"], len(rec.get("moves", [])), z_sente)
+            for k in range(len(rec["samples"]) - 1, -1, -1):
+                smp = rec["samples"][k]
                 if smp["ply"] < skip_plies:
                     continue
                 if threshold < 2**32 and zlib.crc32(
@@ -103,12 +150,14 @@ class Buffer:
                     MT.change_target(balance, smp["ply"], smp.get("stm", 0), armies[init],
                                      material_horizon, material_scale)
                     if balance else float("nan"))
+                self.st_t.append(st_rows[k] if st_rows is not None else nan_st)
                 if len(self.packed) >= max_positions:
                     break
             if len(self.packed) >= max_positions:
                 break
         for lst in (self.packed, self.progress, self.pol_idx, self.pol_p,
-                    self.z, self.rootq, self.a0gb, self.cap_t, self.wdl, self.mat_t):
+                    self.z, self.rootq, self.a0gb, self.cap_t, self.wdl, self.mat_t,
+                    self.st_t):
             lst.reverse()
         self.progress = np.asarray(self.progress, dtype=np.float16)
         self.z = np.asarray(self.z, dtype=np.float32)
@@ -117,6 +166,7 @@ class Buffer:
         self.cap_t = np.asarray(self.cap_t, dtype=np.float32)
         self.mat_t = np.asarray(self.mat_t, dtype=np.float32)
         self.wdl = np.asarray(self.wdl, dtype=np.float32).reshape(-1, 3)
+        self.st_t = np.asarray(self.st_t, dtype=np.float32).reshape(-1, len(SHORT_TERM_HORIZONS))
 
     def __len__(self):
         return len(self.packed)

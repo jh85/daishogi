@@ -9,6 +9,14 @@ With --material-weight w > 0, it adds w * the squared error of the
 material head against the short-horizon material change (--material-horizon
 plies, az/material.py change_target), on rows whose record has a material
 trajectory.
+With --short-term-weight w > 0, it adds w * the mean squared error of the
+short-term value head (KataGo's short-term value targets: the search's root
+value averaged over the next ~16 / 64 / 256 plies, az/buffer.py) on every
+self-play row: unlike the game result, these targets differ from position to
+position, so --value-fraction does not apply to them.
+With --soft-policy-weight w > 0, it adds w * the cross-entropy of the soft
+policy head against the visit distribution raised to 1/--soft-policy-temp
+(KataGo's auxiliary soft policy target; KataGo uses T = 4, weight 8).
 With --value-fraction f < 1, the value term covers only a random share f of
 each batch's self-play rows (puzzle rows keep it), still divided by the full
 batch: a game's positions share one result, and training the value head on
@@ -70,6 +78,12 @@ def main():
                     help="plies ahead for the material change target")
     ap.add_argument("--material-scale", type=float, default=0.05,
                     help="change (share of one army) at which the target reaches tanh(1)")
+    ap.add_argument("--short-term-weight", type=float, default=0.0,
+                    help="weight of the auxiliary short-term value loss (0 = off)")
+    ap.add_argument("--soft-policy-weight", type=float, default=0.0,
+                    help="weight of the auxiliary soft policy loss (0 = off)")
+    ap.add_argument("--soft-policy-temp", type=float, default=4.0,
+                    help="the soft policy target is the visit distribution ^ (1/T)")
     ap.add_argument("--value-fraction", type=float, default=1.0,
                     help="value loss on this random share of each batch's self-play rows")
     ap.add_argument("--puzzle-dirs", nargs="*", default=[],
@@ -106,6 +120,9 @@ def main():
         ap.error("--value-fraction must be in [0, 1]")
     if a.material_weight < 0 or a.material_horizon <= 0 or a.material_scale <= 0:
         ap.error("--material-weight must be >= 0, horizon and scale positive")
+    if a.short_term_weight < 0 or a.soft_policy_weight < 0 or a.soft_policy_temp <= 0:
+        ap.error("--short-term-weight and --soft-policy-weight must be >= 0, "
+                 "--soft-policy-temp positive")
 
     torch.manual_seed(a.seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -141,16 +158,24 @@ def main():
         return 1e-4 + 0.5 * (a.lr - 1e-4) * (1 + np.cos(np.pi * min(t, 1)))
 
     use_mat = a.material_weight > 0
+    use_st = a.short_term_weight > 0
+    use_soft = a.soft_policy_weight > 0
+    use_aux = use_st or use_soft
     buf = B.Buffer(a.games_dirs, a.max_positions, sample_fraction=a.sample_fraction,
                    cap_score_max=a.cap_score_max, cap_score_scale=a.cap_score_scale,
                    material_horizon=a.material_horizon if use_mat else 0,
-                   material_scale=a.material_scale)
+                   material_scale=a.material_scale, short_term=use_st)
     print(f"[train] buffer: {len(buf)} positions", flush=True)
     if use_mat:
         have = np.isfinite(buf.mat_t)
         print(f"[train] material targets: {int(have.sum())} positions "
               f"(horizon {a.material_horizon}, mean |t| {np.abs(buf.mat_t[have]).mean() if have.any() else 0:.3f})",
               flush=True)
+    if use_st:
+        have = np.isfinite(buf.st_t[:, 0])
+        print(f"[train] short-term value targets: {int(have.sum())} positions "
+              f"(horizons {B.SHORT_TERM_HORIZONS}, mean |t| "
+              f"{np.round(np.abs(buf.st_t[have]).mean(0), 3) if have.any() else 0})", flush=True)
     if len(buf) < a.batch:
         print("[train] not enough data", flush=True)
         return 1
@@ -184,12 +209,19 @@ def main():
             tm[:n_game] = buf.mat_t[idx]
             mrows = torch.from_numpy(np.isfinite(tm)).to(device)
             target_m = torch.from_numpy(np.nan_to_num(tm)).to(device)
+        if use_st:  # puzzle rows have no short-term target
+            ts = np.full((a.batch, M.SHORT_TERM_HEADS), np.nan, dtype=np.float32)
+            ts[:n_game] = buf.st_t[idx]
+            srows = torch.from_numpy(np.isfinite(ts[:, 0])).to(device)
+            target_s = torch.from_numpy(np.nan_to_num(ts)).to(device)
         planes = M.unpack_batch_device(packed.tobytes(), prog, device)
         target_v = torch.from_numpy(tv).to(device)
         vrows = torch.from_numpy(value_rows(rng, n_game, a.batch, a.value_fraction)).to(device)
 
         with amp():
-            if use_mat:
+            if use_aux:
+                policy, wdl, mat, st, soft = net.forward_aux(planes, soft_policy=use_soft)
+            elif use_mat:
                 policy, wdl, mat = net(planes, material=True)
             else:
                 policy, wdl = net(planes)
@@ -213,6 +245,18 @@ def main():
             per_m = (mat.float() - target_m) ** 2 * mrows
             loss = loss + a.material_weight * per_m.sum() / a.batch
             m_mean = per_m.sum() / mrows.sum().clamp(min=1)  # reported: per row with a target
+        if use_st:
+            per_s = ((st.float() - target_s) ** 2).mean(1) * srows
+            loss = loss + a.short_term_weight * per_s.sum() / a.batch
+            s_mean = per_s.sum() / srows.sum().clamp(min=1)
+        if use_soft:
+            # the visit distribution ^ (1/T), renormalized per row
+            sp = mp ** (1.0 / a.soft_policy_temp)
+            norm = torch.zeros(a.batch, device=device).index_add_(0, bi, sp)
+            sp = sp / norm.clamp(min=1e-12)[bi]
+            slogp = F.log_softmax(soft.float(), dim=1)
+            loss_soft = -(sp * slogp[bi, mi]).sum() / a.batch
+            loss = loss + a.soft_policy_weight * loss_soft
 
         if not torch.isfinite(loss):
             raise RuntimeError(f"nonfinite loss at step {step}")
@@ -224,7 +268,9 @@ def main():
         if step % a.log_every == 0:
             print(f"[train] step {step} loss {loss.item():.4f} "
                   f"(p {loss_p.item():.4f} v {v_mean.item():.4f}) "
-                  + (f"m {m_mean.item():.4f} " if use_mat else "") +
+                  + (f"m {m_mean.item():.4f} " if use_mat else "")
+                  + (f"st {s_mean.item():.4f} " if use_st else "")
+                  + (f"sp {loss_soft.item():.4f} " if use_soft else "") +
                   f"lr {lr_at(step):.2e} "
                   f"({(time.time() - t0) / (step - a.step0 + 1):.2f}s/step)",
                     flush=True)

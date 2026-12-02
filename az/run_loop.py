@@ -150,6 +150,12 @@ def main():
                     help="passthrough to train.py: auxiliary short-horizon material loss")
     ap.add_argument("--material-horizon", type=int, default=64,
                     help="passthrough to train.py")
+    ap.add_argument("--short-term-weight", type=float, default=0.0,
+                    help="passthrough to train.py: auxiliary short-term value loss")
+    ap.add_argument("--soft-policy-weight", type=float, default=0.0,
+                    help="passthrough to train.py: auxiliary soft policy loss")
+    ap.add_argument("--soft-policy-temp", type=float, default=4.0,
+                    help="passthrough to train.py")
     ap.add_argument("--value-fraction", type=float, default=1.0,
                     help="passthrough to train.py: value loss on this share of rows")
     ap.add_argument("--cap-score-scale", type=float, default=0.1,
@@ -326,6 +332,11 @@ def main():
                    "--value-fraction", str(a.value_fraction),
                    "--material-weight", str(a.material_weight),
                    "--material-horizon", str(a.material_horizon)]
+            if a.short_term_weight > 0:
+                cmd += ["--short-term-weight", str(a.short_term_weight)]
+            if a.soft_policy_weight > 0:
+                cmd += ["--soft-policy-weight", str(a.soft_policy_weight),
+                        "--soft-policy-temp", str(a.soft_policy_temp)]
             if a.lr_decay_steps:
                 cmd += ["--lr-decay-steps", str(a.lr_decay_steps)]
             if a.lr:
