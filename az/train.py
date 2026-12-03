@@ -17,6 +17,17 @@ position, so --value-fraction does not apply to them.
 With --soft-policy-weight w > 0, it adds w * the cross-entropy of the soft
 policy head against the visit distribution raised to 1/--soft-policy-temp
 (KataGo's auxiliary soft policy target; KataGo uses T = 4, weight 8).
+With --fate-weight w > 0, it adds w * the piece-fate loss: per position, the
+summed binary cross-entropy over the occupied squares of "this piece is
+captured within --fate-horizon plies" (our counterpart of KataGo's ownership
+target, az/buffer.py piece_fate).
+With --opponent-weight w > 0, it adds w * the cross-entropy of the
+opponent-reply head against the opponent's actual next move (KataGo's
+auxiliary opponent policy target; KataGo uses 0.15).
+With --surprise-weight s > 0, batches sample positions with probability
+(1 - s) / N + s * KL_i / sum KL, KL_i the search policy's divergence from the
+network's prior (az/surprise.py sidecars; KataGo's policy surprise
+weighting uses s = 0.5).
 With --value-fraction f < 1, the value term covers only a random share f of
 each batch's self-play rows (puzzle rows keep it), still divided by the full
 batch: a game's positions share one result, and training the value head on
@@ -68,7 +79,9 @@ def main():
                          "1e-4 floor; 0 = decay over this run's --steps "
                          "(degenerates to constant 1e-4 once step0 > warmup)")
     ap.add_argument("--value-target",
-                    choices=["z", "softz", "a0gb", "blend"], default="blend")
+                    choices=["z", "softz", "a0gb", "blend", "td"], default="blend")
+    ap.add_argument("--td-horizon", type=int, default=256,
+                    help="--value-target td: the short-term horizon (az/buffer.py) mixed in")
     ap.add_argument("--lam", type=float, default=0.5,
                     help="search-Q share of the blended target")
     ap.add_argument("--value-weight", type=float, default=1.0)
@@ -84,6 +97,14 @@ def main():
                     help="weight of the auxiliary soft policy loss (0 = off)")
     ap.add_argument("--soft-policy-temp", type=float, default=4.0,
                     help="the soft policy target is the visit distribution ^ (1/T)")
+    ap.add_argument("--fate-weight", type=float, default=0.0,
+                    help="weight of the auxiliary piece-fate loss (0 = off)")
+    ap.add_argument("--fate-horizon", type=int, default=16,
+                    help="plies ahead for the piece-fate target")
+    ap.add_argument("--opponent-weight", type=float, default=0.0,
+                    help="weight of the auxiliary opponent-reply policy loss (0 = off)")
+    ap.add_argument("--surprise-weight", type=float, default=0.0,
+                    help="share of the sampling weight proportional to policy surprise (0 = uniform)")
     ap.add_argument("--value-fraction", type=float, default=1.0,
                     help="value loss on this random share of each batch's self-play rows")
     ap.add_argument("--puzzle-dirs", nargs="*", default=[],
@@ -120,6 +141,9 @@ def main():
         ap.error("--value-fraction must be in [0, 1]")
     if a.material_weight < 0 or a.material_horizon <= 0 or a.material_scale <= 0:
         ap.error("--material-weight must be >= 0, horizon and scale positive")
+    if a.fate_weight < 0 or a.fate_horizon <= 0 or a.opponent_weight < 0 or not 0 <= a.surprise_weight <= 1:
+        ap.error("--fate-weight and --opponent-weight must be >= 0, --fate-horizon positive, "
+                 "--surprise-weight in [0, 1]")
     if a.short_term_weight < 0 or a.soft_policy_weight < 0 or a.soft_policy_temp <= 0:
         ap.error("--short-term-weight and --soft-policy-weight must be >= 0, "
                  "--soft-policy-temp positive")
@@ -159,12 +183,18 @@ def main():
 
     use_mat = a.material_weight > 0
     use_st = a.short_term_weight > 0
+    if a.value_target == "td" and a.td_horizon not in B.SHORT_TERM_HORIZONS:
+        ap.error(f"--td-horizon must be one of {B.SHORT_TERM_HORIZONS}")
     use_soft = a.soft_policy_weight > 0
-    use_aux = use_st or use_soft
+    use_fate = a.fate_weight > 0
+    use_opp = a.opponent_weight > 0
+    use_aux = use_st or use_soft or use_fate or use_opp
     buf = B.Buffer(a.games_dirs, a.max_positions, sample_fraction=a.sample_fraction,
                    cap_score_max=a.cap_score_max, cap_score_scale=a.cap_score_scale,
                    material_horizon=a.material_horizon if use_mat else 0,
-                   material_scale=a.material_scale, short_term=use_st)
+                   material_scale=a.material_scale, short_term=use_st or a.value_target == "td",
+                   fate_horizon=a.fate_horizon if use_fate else 0, opponent=use_opp,
+                   surprise=a.surprise_weight > 0)
     print(f"[train] buffer: {len(buf)} positions", flush=True)
     if use_mat:
         have = np.isfinite(buf.mat_t)
@@ -176,10 +206,35 @@ def main():
         print(f"[train] short-term value targets: {int(have.sum())} positions "
               f"(horizons {B.SHORT_TERM_HORIZONS}, mean |t| "
               f"{np.round(np.abs(buf.st_t[have]).mean(0), 3) if have.any() else 0})", flush=True)
+    if use_fate:
+        occ, cap = buf.fate(np.arange(min(len(buf), 20000)))
+        print(f"[train] piece-fate targets: horizon {a.fate_horizon}, "
+              f"{cap.sum() / max(occ.sum(), 1):.4f} of pieces captured", flush=True)
+    if use_opp:
+        print(f"[train] opponent-reply targets: {int((buf.opp >= 0).sum())} positions", flush=True)
+    sample_cdf = None
+    if a.surprise_weight > 0:
+        kl = buf.surprise.astype(np.float64)
+        known = np.isfinite(kl)
+        if not known.any():
+            print("[train] no surprise sidecars: uniform sampling", flush=True)
+        else:
+            kl[~known] = kl[known].mean()
+            kl = np.maximum(kl, 0)
+            w = (1 - a.surprise_weight) / len(kl) + a.surprise_weight * kl / kl.sum()
+            sample_cdf = np.cumsum(w)
+            sample_cdf /= sample_cdf[-1]
+            print(f"[train] surprise weighting {a.surprise_weight}: {int(known.sum())} positions "
+                  f"with KL (mean {kl[known].mean():.3f}); max weight {w.max() * len(w):.1f}x uniform",
+                  flush=True)
     if len(buf) < a.batch:
         print("[train] not enough data", flush=True)
         return 1
-    wdl_targets = buf.value_targets(a.value_target, a.lam)
+    wdl_targets = buf.value_targets(a.value_target, a.lam, a.td_horizon)
+    if a.value_target != "z":
+        print(f"[train] value target {a.value_target} (lam {a.lam}"
+              + (f", horizon {a.td_horizon}" if a.value_target == "td" else "")
+              + f"): mean WDL {np.round(wdl_targets.mean(0), 3)}", flush=True)
     n_puzzle = int(round(a.batch * a.puzzle_fraction)) if a.puzzle_dirs else 0
     if n_puzzle:
         pbuf = B.Buffer(a.puzzle_dirs)
@@ -195,7 +250,10 @@ def main():
     for step in range(a.step0, a.step0 + a.steps):
         opt.set_lr(float(lr_at(step)))
         n_game = a.batch - n_puzzle
-        idx = rng.choice(len(buf), size=n_game, replace=len(buf) < n_game)
+        if sample_cdf is not None:
+            idx = np.minimum(np.searchsorted(sample_cdf, rng.random(n_game)), len(buf) - 1)
+        else:
+            idx = rng.choice(len(buf), size=n_game, replace=len(buf) < n_game)
         packed, prog, (pol_idx, pol_p) = buf.batch(idx)
         tv = wdl_targets[idx]
         if n_puzzle:
@@ -214,13 +272,26 @@ def main():
             ts[:n_game] = buf.st_t[idx]
             srows = torch.from_numpy(np.isfinite(ts[:, 0])).to(device)
             target_s = torch.from_numpy(np.nan_to_num(ts)).to(device)
+        if use_fate:  # puzzle rows: no piece-fate target (all squares masked)
+            fo = np.zeros((a.batch, M.BOARD), dtype=bool)
+            fc = np.zeros((a.batch, M.BOARD), dtype=bool)
+            fo[:n_game], fc[:n_game] = buf.fate(idx)
+            fate_occ = torch.from_numpy(fo).to(device)
+            fate_cap = torch.from_numpy(fc.astype(np.float32)).to(device)
+        if use_opp:
+            to = np.full(a.batch, -1, dtype=np.int64)
+            to[:n_game] = buf.opp[idx]
+            opp_rows = torch.from_numpy(to >= 0).to(device)
+            opp_idx = torch.from_numpy(np.maximum(to, 0)).to(device)
         planes = M.unpack_batch_device(packed.tobytes(), prog, device)
         target_v = torch.from_numpy(tv).to(device)
         vrows = torch.from_numpy(value_rows(rng, n_game, a.batch, a.value_fraction)).to(device)
 
         with amp():
             if use_aux:
-                policy, wdl, mat, st, soft = net.forward_aux(planes, soft_policy=use_soft)
+                out = net.forward_aux(planes, soft_policy=use_soft, opponent_policy=use_opp)
+                policy, wdl, mat = out["policy"], out["wdl"], out["material"]
+                st, soft = out["short_term"], out.get("soft")
             elif use_mat:
                 policy, wdl, mat = net(planes, material=True)
             else:
@@ -257,6 +328,16 @@ def main():
             slogp = F.log_softmax(soft.float(), dim=1)
             loss_soft = -(sp * slogp[bi, mi]).sum() / a.batch
             loss = loss + a.soft_policy_weight * loss_soft
+        if use_fate:
+            bce = F.binary_cross_entropy_with_logits(out["fate"].float(), fate_cap, reduction="none")
+            loss_fate = (bce * fate_occ).sum() / a.batch      # summed over each position's pieces
+            loss = loss + a.fate_weight * loss_fate
+        if use_opp:
+            ologp = F.log_softmax(out["opponent"].float(), dim=1)
+            per_o = -ologp.gather(1, opp_idx[:, None]).squeeze(1) * opp_rows
+            loss_opp = per_o.sum() / a.batch
+            o_mean = per_o.sum() / opp_rows.sum().clamp(min=1)
+            loss = loss + a.opponent_weight * loss_opp
 
         if not torch.isfinite(loss):
             raise RuntimeError(f"nonfinite loss at step {step}")
@@ -270,7 +351,9 @@ def main():
                   f"(p {loss_p.item():.4f} v {v_mean.item():.4f}) "
                   + (f"m {m_mean.item():.4f} " if use_mat else "")
                   + (f"st {s_mean.item():.4f} " if use_st else "")
-                  + (f"sp {loss_soft.item():.4f} " if use_soft else "") +
+                  + (f"sp {loss_soft.item():.4f} " if use_soft else "")
+                  + (f"fate {loss_fate.item():.4f} " if use_fate else "")
+                  + (f"opp {o_mean.item():.4f} " if use_opp else "") +
                   f"lr {lr_at(step):.2e} "
                   f"({(time.time() - t0) / (step - a.step0 + 1):.2f}s/step)",
                     flush=True)
@@ -298,7 +381,7 @@ def main():
                            replace=False)
         vpacked, vprog, (vi, vp) = vbuf.batch(vidx)
         vt = torch.from_numpy(
-            vbuf.value_targets(a.value_target, a.lam)[vidx]).to(device)
+            vbuf.value_targets("z", a.lam)[vidx]).to(device)
         vplanes = M.unpack_batch_device(vpacked.tobytes(), vprog, device)
         vbi = torch.from_numpy(np.concatenate(
             [np.full(len(p), i) for i, p in enumerate(vi)])).to(device)

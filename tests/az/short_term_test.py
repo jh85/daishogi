@@ -83,14 +83,19 @@ class HeadsTest(unittest.TestCase):
     def test_forward_aux(self):
         x = torch.randn(2, 114, 15, 15)
         p, v, m = self.net(x, material=True)
-        p2, v2, m2, st, soft = self.net.forward_aux(x)
-        torch.testing.assert_close(p, p2)
-        torch.testing.assert_close(v, v2)
-        torch.testing.assert_close(m, m2)
+        out = self.net.forward_aux(x, opponent_policy=True)
+        torch.testing.assert_close(p, out["policy"])
+        torch.testing.assert_close(v, out["wdl"])
+        torch.testing.assert_close(m, out["material"])
+        st = out["short_term"]
         self.assertEqual(tuple(st.shape), (2, M.SHORT_TERM_HEADS))
         self.assertTrue(bool((st.abs() < 1).all()))
-        self.assertEqual(tuple(soft.shape), (2, M.POLICY_SIZE))
-        self.assertIsNone(self.net.forward_aux(x, soft_policy=False)[4])
+        self.assertEqual(tuple(out["soft"].shape), (2, M.POLICY_SIZE))
+        self.assertEqual(tuple(out["opponent"].shape), (2, M.POLICY_SIZE))
+        self.assertEqual(tuple(out["fate"].shape), (2, M.BOARD))
+        lean = self.net.forward_aux(x, soft_policy=False)
+        self.assertNotIn("soft", lean)
+        self.assertNotIn("opponent", lean)
 
     def test_checkpoint_without_the_new_heads_loads(self):
         new = M.SHORT_TERM_PREFIXES + M.SOFT_POLICY_PREFIXES

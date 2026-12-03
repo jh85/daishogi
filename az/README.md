@@ -546,6 +546,56 @@ games, its value head is within 0.005 of the main line's. Scored on each
 run's own games it looked 0.05 better: the games differ in difficulty, so
 compare runs on the same games.
 
+### More KataGo ideas and search-value targets (experiment)
+
+Three more training-only options, off by default (`train.py`):
+
+- **Piece fate** (`--fate-weight`, `--fate-horizon 16`), our counterpart of
+  KataGo's ownership map: per occupied square, will the piece there be
+  captured within H plies? Targets come from replaying square occupancy
+  from the record (captures on the last square, and on the first step of a
+  lion-power move that does not return to its start).
+- **Opponent reply** (`--opponent-weight`): a third policy head predicting
+  the opponent's next move from the record.
+- **Policy surprise weighting** (`--surprise-weight`): `az/surprise.py`
+  writes `<game>.surprise.npy`, the KL of each sample's search policy from
+  the prior of the checkpoint that played it; training then samples rows
+  with probability `(1 - s) / N + s * KL_i / sum KL`.
+
+`--value-target blend --lam L` and `--value-target td --td-horizon H` now
+also work with material scoring of capped games: the value target becomes
+`(1 - L) * z + L * search`, with search the position's root value (blend) or
+its short-term target over H plies (td). `heldout_loss.py` reports the
+decisive-game AUC and the capped "side ahead right" share, which (unlike
+the cross-entropy) do not depend on how many draws a network predicts.
+
+Offline tests: run5_wheels' checkpoint 380 trained 4,800 steps on its games
+up to iteration 400 with the short-term and soft policy heads, scored on
+iterations 401-407 (unseen). Auxiliary heads (`az/data/st_exp2`):
+
+| arm | value CE - guess | capped correlation | policy CE | own head |
+|---|---|---|---|---|
+| base | -0.020 | 0.47 | 4.071 | |
+| base, other batches | -0.022 | 0.46 | 4.072 | |
+| + piece fate (0.1) | -0.022 | 0.48 | 4.073 | AUC 0.935 |
+| + opponent reply (0.15) | -0.032 | 0.49 | 4.073 | CE 3.93 |
+| + surprise (0.5) | -0.024 | 0.47 | 4.072 | |
+
+None is clearly above the noise. Value targets (`az/data/st_exp3`):
+
+| value target | decisive AUC | capped correlation | capped side ahead right |
+|---|---|---|---|
+| z (base) | 0.654 | 0.476 | 65.6% |
+| z (base, other batches) | 0.627 | 0.468 | 65.4% |
+| blend, L 0.25 | 0.664 | 0.523 | 67.0% |
+| blend, L 0.5 | 0.680 | 0.550 | 67.8% |
+| td 256, L 0.5 | 0.676 | 0.546 | 67.9% |
+| td 256, L 1 | 0.675 | 0.544 | 67.0% |
+
+The search-value blend is the first change to lift the value head clearly
+above the batch-order noise; the self-play test is run5_wheels_f (from
+iteration 411, blend L 0.5 with the two kept heads).
+
 ## Open points
 
 1. **Value generalization.** run4's value head does not yet beat a

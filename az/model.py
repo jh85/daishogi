@@ -17,6 +17,11 @@ Ported from ../chushogi (az/model.py, commit d578c81), resized for the
   - soft policy head (training only): a second from-to / double-move policy
     trained on the visit distribution raised to 1/T, T = 4 (KataGo's
     auxiliary soft policy target).
+  - piece-fate head (training only): per square, a logit for "the piece on
+    this square is captured within the next H plies" (our counterpart of
+    KataGo's ownership map; az/buffer.py piece_fate).
+  - opponent-reply head (training only): a third policy predicting the
+    opponent's next move (KataGo's auxiliary opponent policy target).
 
 Policy layout (115,650): [from-to 50,625 | from-to-promote 50,625 |
 double-move 14,400], matching src/az/encode.cpp.
@@ -81,6 +86,13 @@ class DaiNet(nn.Module):
         self.sk2 = nn.Linear(d_model, 64)
         self.sdbl = nn.Sequential(nn.Linear(d_model, 128), nn.GELU(),
                                   nn.Linear(128, 64))
+        self.fate = nn.Sequential(nn.Linear(d_model, 64), nn.GELU(), nn.Linear(64, 1))
+        self.oq1 = nn.Linear(d_model, 64)
+        self.ok1 = nn.Linear(d_model, 64)
+        self.oq2 = nn.Linear(d_model, 64)
+        self.ok2 = nn.Linear(d_model, 64)
+        self.odbl = nn.Sequential(nn.Linear(d_model, 128), nn.GELU(),
+                                  nn.Linear(128, 64))
 
     def _trunk(self, planes):
         b = planes.shape[0]
@@ -113,23 +125,32 @@ class DaiNet(nn.Module):
             return policy, wdl, self._material(x)
         return policy, wdl
 
-    def forward_aux(self, planes, soft_policy=True):
-        """Training: (policy, wdl, material (B,), short-term values (B, 3) in
-        (-1, 1), soft-policy logits (B, 115650) or None)."""
+    def forward_aux(self, planes, soft_policy=True, opponent_policy=False):
+        """Training: a dict with "policy", "wdl", "material" (B,),
+        "short_term" (B, 3) in (-1, 1), "fate" (B, 225) logits, and the
+        policy logits "soft" / "opponent" (B, 115650) when asked for."""
         b = planes.shape[0]
         x = self._trunk(planes)
-        policy = self._policy(x, self.q1, self.k1, self.q2, self.k2, self.dbl)
-        wdl = self.vfc(self.vpool(x).reshape(b, 8 * BOARD))
-        st = torch.tanh(self.tfc(self.tpool(x).reshape(b, 4 * BOARD)))
-        soft = (self._policy(x, self.sq1, self.sk1, self.sq2, self.sk2, self.sdbl)
-                if soft_policy else None)
-        return policy, wdl, self._material(x), st, soft
+        out = dict(
+            policy=self._policy(x, self.q1, self.k1, self.q2, self.k2, self.dbl),
+            wdl=self.vfc(self.vpool(x).reshape(b, 8 * BOARD)),
+            material=self._material(x),
+            short_term=torch.tanh(self.tfc(self.tpool(x).reshape(b, 4 * BOARD))),
+            fate=self.fate(x).squeeze(-1))
+        if soft_policy:
+            out["soft"] = self._policy(x, self.sq1, self.sk1, self.sq2, self.sk2, self.sdbl)
+        if opponent_policy:
+            out["opponent"] = self._policy(x, self.oq1, self.ok1, self.oq2, self.ok2, self.odbl)
+        return out
 
 
 MATERIAL_PREFIXES = ("mpool.", "mfc.")
 SHORT_TERM_PREFIXES = ("tpool.", "tfc.")
 SOFT_POLICY_PREFIXES = ("sq1.", "sk1.", "sq2.", "sk2.", "sdbl.")
-AUX_PREFIXES = MATERIAL_PREFIXES + SHORT_TERM_PREFIXES + SOFT_POLICY_PREFIXES
+FATE_PREFIXES = ("fate.",)
+OPPONENT_PREFIXES = ("oq1.", "ok1.", "oq2.", "ok2.", "odbl.")
+AUX_PREFIXES = (MATERIAL_PREFIXES + SHORT_TERM_PREFIXES + SOFT_POLICY_PREFIXES
+                + FATE_PREFIXES + OPPONENT_PREFIXES)
 
 
 def load_weights(net, state_dict):
