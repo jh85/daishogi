@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "../game.h"
 #include "../position.h"
 #include "mcts.h"
 
@@ -43,11 +44,20 @@ struct GameRecord {
   float fullSearchProb = 1.f;
   int fastSims = 32;
   int plyCap = 0;
+  int gamePlies = 0;  // per-game ply budget beyond start (0 = global plyCap only)
   size_t mateNodes = 0;  // the mate-solver settings (MctsConfig)
   int probeDepth = 0;
   size_t probeNodes = 0;
   std::string modelId;
   std::string gameId;
+  // Start-position provenance (section 3).
+  std::string startMode = "initial";
+  std::string startEntry;
+  std::string startSource = "initial";
+  int startDistance = -1;  // -1 = none (initial / visited)
+  int startPly = 0;
+  std::string rootSfen;
+  std::vector<std::string> prefixMoves;
   // Mate-solver activity over the game: moves played from a proven root
   // mate, in-tree probes and the mates they proved, solver nodes.
   int rootMates = 0;
@@ -81,9 +91,14 @@ struct SelfplayConfig {
   // fastSims without noise. 1 = every move full (chushogi behaviour).
   float fullSearchProb = 1.f;
   int fastSims = 32;
+  int gamePlies = 0;  // 0 = run to global maxPlyCap; > 0 = max plies beyond start
   uint64_t seed = 1;
   std::string modelId;
   std::string gameId;
+  std::string startMode = "initial";
+  std::string startEntry;
+  std::string startSource = "initial";
+  int startDistance = -1;
   MctsConfig mcts;
 };
 
@@ -96,6 +111,11 @@ float moveTemperature(const SelfplayConfig& cfg, int ply);
 
 GameRecord playGame(const std::string& initialSfen, const SelfplayConfig& cfg,
                     Evaluator& eval);
+
+// Starts self-play from an existing game state (preserving full move history,
+// repetition/perpetual-check state, and source ply count).
+GameRecord playGame(const dai::Game& startGame, const std::vector<uint64_t>& priorHashes,
+                    const SelfplayConfig& cfg, Evaluator& eval, bool preservePly = true);
 
 void writeGameRecord(const GameRecord& rec, const std::string& path);
 

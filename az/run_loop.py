@@ -18,6 +18,7 @@ Usage: run_loop.py [--run-dir az/data/run1] [--workers 4] [--games 8]
 """
 
 import argparse
+import concurrent.futures
 import fcntl
 import math
 import json
@@ -213,6 +214,35 @@ def main():
     ap.add_argument("--ply-cap", type=int, default=1500,
                     help="game draw cap in plies for self-play and tournaments "
                          "(daishogi-az --ply-cap; the network's progress plane is ply / cap)")
+    # Start-position modes (section 3): initial (default), backward, visited.
+    ap.add_argument("--start-mode", choices=["initial", "backward", "visited"], default="initial",
+                    help="where self-play games start (initial | backward | visited)")
+    ap.add_argument("--start-archive", nargs="*", default=[],
+                    help="one or more backward-start archive directories (required for backward mode)")
+    ap.add_argument("--start-source-weights", default="random=1.0,selfplay=1.0",
+                    help="comma-separated source=weight pairs for backward mode")
+    ap.add_argument("--no-selfplay-archive", action="store_true",
+                    help="disable adding this run's own decisive games to its backward archive")
+    ap.add_argument("--init-start-prob", type=float, default=0.1,
+                    help="probability of starting from the initial position in backward/visited mode")
+    ap.add_argument("--game-plies", type=int, default=256,
+                    help="max plies beyond non-initial start before truncation")
+    ap.add_argument("--start-schedule", choices=["fixed", "adaptive"], default="fixed",
+                    help="frontier D schedule for backward starts")
+    ap.add_argument("--start-d0", type=int, default=8,
+                    help="initial frontier distance D0 for backward starts")
+    ap.add_argument("--start-d-max", type=int, default=256,
+                    help="maximum frontier distance D_max for backward starts")
+    ap.add_argument("--start-ramp-iters", type=int, default=50,
+                    help="iterations for linear ramp from D0 to D_max (fixed schedule)")
+    ap.add_argument("--start-adaptive-factor", type=float, default=1.5,
+                    help="growth factor when adaptive schedule advances D")
+    ap.add_argument("--start-adaptive-threshold", type=float, default=0.5,
+                    help="top-quarter decisive-rate threshold for adaptive schedule")
+    ap.add_argument("--start-adaptive-window", type=int, default=3,
+                    help="recent iteration window for adaptive schedule")
+    ap.add_argument("--visited-capacity", type=int, default=20000,
+                    help="per-run circular buffer size for visited-state starts")
     ap.add_argument("--resume", action="store_true",
                     help="continue iteration numbering after existing "
                          "iter_*.pt checkpoints in the run dir")
@@ -244,6 +274,16 @@ def main():
         ap.error("--skip-plies must be nonnegative")
     if a.value_target == "td-lambda" and a.full_prob < 1.0:
         ap.error("--value-target td-lambda requires --full-prob 1.0 so every ply has a sample")
+    if not math.isfinite(a.init_start_prob) or not (0.0 <= a.init_start_prob <= 1.0):
+        ap.error("--init-start-prob must be finite and in [0, 1]")
+    if a.game_plies <= 0:
+        ap.error("--game-plies must be positive")
+    if a.start_d0 < 1 or a.start_d_max < a.start_d0:
+        ap.error("require 1 <= --start-d0 <= --start-d-max")
+    if a.start_ramp_iters < 0 or a.visited_capacity <= 0:
+        ap.error("--start-ramp-iters must be >= 0 and --visited-capacity positive")
+    if a.start_mode == "backward" and not a.start_archive:
+        ap.error("--start-mode backward requires at least one --start-archive directory")
     a.az = str(Path(a.az).resolve())
     engine = ([a.az] + (["--promotion", a.promotion] if a.promotion else [])
               + (["--ply-cap", str(a.ply_cap)] if a.ply_cap != 1500 else []))
@@ -318,6 +358,53 @@ def main():
                 it0 = int(existing[-1].stem.split("_")[1]) + 1
             say(f"[loop] resuming {current} at iter {it0}")
 
+        # Initialize start-position archive / schedule / visited-state buffer.
+        archive = None
+        schedule = None
+        visited_buf = None
+        start_state_path = run / "start_state.json"
+        selfplay_archive_path = run / "selfplay_archive" / "state.json"
+        visited_buf_path = run / "visited_buffer.json"
+        start_history_path = run / "start_history.jsonl"
+        if a.start_mode != "initial":
+            import numpy as np
+            import start_archive as SA
+            if a.start_mode == "backward":
+                weights = SA.parse_source_weights(a.start_source_weights)
+                if a.no_selfplay_archive:
+                    weights["selfplay"] = 0.0
+                archive = SA.StartArchive(source_weights=weights, d_max=a.start_d_max)
+                for adir in a.start_archive:
+                    m = archive.load_dir(adir, split="train")
+                    say(f"[loop] loaded start archive {adir} "
+                        f"(archive_id={m.get('archive_id', '')[:16]}, "
+                        f"train_entries={m.get('counts', {}).get('train_entries', '?')})")
+                if a.resume and selfplay_archive_path.exists() and not a.no_selfplay_archive:
+                    n_sp = archive.load_selfplay_state(selfplay_archive_path)
+                    say(f"[loop] restored {n_sp} per-run decisive self-play archive entries")
+                if a.resume and start_state_path.exists():
+                    st = json.loads(start_state_path.read_text())
+                    schedule = SA.FrontierSchedule.from_dict(st["schedule"])
+                    say(f"[loop] restored frontier schedule ({schedule.mode}, D={schedule.frontier(it0)})")
+                else:
+                    schedule = SA.FrontierSchedule(
+                        mode=a.start_schedule,
+                        d0=a.start_d0,
+                        d_max=a.start_d_max,
+                        ramp_iters=a.start_ramp_iters,
+                        adaptive_factor=a.start_adaptive_factor,
+                        adaptive_threshold=a.start_adaptive_threshold,
+                        adaptive_window=a.start_adaptive_window,
+                    )
+            elif a.start_mode == "visited":
+                if a.resume and visited_buf_path.exists():
+                    visited_buf = SA.VisitedStateBuffer.load(
+                        visited_buf_path, capacity=a.visited_capacity
+                    )
+                    say(f"[loop] restored visited-state buffer ({len(visited_buf)}/{visited_buf.capacity})")
+                else:
+                    visited_buf = SA.VisitedStateBuffer(capacity=a.visited_capacity)
+
         mate = (f" --mate-nodes {a.mate_nodes} --probe-depth {a.probe_depth}"
                 f" --probe-nodes {a.probe_nodes}")
         if (a.move_temp_early, a.move_temp_late) != (1.0, 1.0):
@@ -334,13 +421,86 @@ def main():
             wheels = wheels_options(a, blend, prior)  # appended to every self-play command
             if a.material_blend > 0 or a.capture_prior > 0:
                 say(f"[loop] iter {it}: material blend {blend:.4g}, capture prior {prior:.4g}")
+
+            # Deterministically sample per-game starts for this iteration.
+            frontier_d = None
+            start_specs = None
+            if a.start_mode != "initial":
+                start_rng = np.random.default_rng(
+                    (a.seed * 1_000_003 + it * 97 + 17) & ((1 << 64) - 1)
+                )
+                start_specs = {}
+                if a.start_mode == "backward":
+                    frontier_d = schedule.frontier(it)
+                    for w in range(a.workers):
+                        for g in range(a.games):
+                            if start_rng.random() < a.init_start_prob:
+                                start_specs[(w, g)] = SA.initial_start_spec(mode="backward")
+                            else:
+                                start_specs[(w, g)] = archive.sample(
+                                    frontier_d, start_rng, game_plies=a.game_plies
+                                )
+                    say(f"[loop] iter {it}: start_mode=backward D={frontier_d} "
+                        f"sources={archive.counts_by_source()}")
+                elif a.start_mode == "visited":
+                    for w in range(a.workers):
+                        for g in range(a.games):
+                            if visited_buf.empty or start_rng.random() < a.init_start_prob:
+                                start_specs[(w, g)] = SA.initial_start_spec(mode="visited")
+                            else:
+                                start_specs[(w, g)] = visited_buf.sample(
+                                    start_rng, game_plies=a.game_plies
+                                )
+                    say(f"[loop] iter {it}: start_mode=visited "
+                        f"buffer={len(visited_buf)}/{visited_buf.capacity}")
+
             if a.dynamic_games:
                 options=(f"--temp-plies {a.temp_plies} --sims {a.sims} --batch {a.batch} "
                          f"--root-policy-temp {a.root_policy_temp}"
                          f" --full-prob {a.full_prob} --fast-sims {a.fast_sims}"
                          f" --model-id {model_id}{mate}{wheels}")
                 total_plies,total_games=run_dynamic(engine,[s[0] for s in servers],a.workers,a.games,
-                    a.seed,it,games_dir/f"iter_{it:06d}",options)
+                    a.seed,it,games_dir/f"iter_{it:06d}",options,start_specs=start_specs)
+            elif start_specs is not None:
+                # Static workers with per-game start positions (backward/visited).
+                def run_static_worker(w):
+                    port = servers[w % len(servers)][0]
+                    base_seed = a.seed + it * 100003 + w * 101
+                    lines = []
+                    for g in range(a.games):
+                        spec = start_specs[(w, g)]
+                        gdir = games_dir / f"iter_{it:06d}" / f"worker_{w:04d}" / f"game_{g:04d}"
+                        gid = f"it{it:06d}_w{w:04d}_g{g:04d}"
+                        if spec.use_history:
+                            lines.append(spec.position_command())
+                        lines.append(
+                            f"selfplay --games 1 --sims {a.sims} "
+                            f"--temp-plies {a.temp_plies} --root-policy-temp {a.root_policy_temp} "
+                            f"--batch {a.batch} --seed {base_seed + g} --out {gdir} "
+                            f"--full-prob {a.full_prob} --fast-sims {a.fast_sims} "
+                            f"--model-id {model_id} --game-id {gid} "
+                            f"{spec.selfplay_start_flags()}{mate}{wheels} "
+                            f"--eval pipe --port {port}"
+                        )
+                    lines.append("quit")
+                    script = "\n".join(lines) + "\n"
+                    with subprocess.Popen(
+                        engine, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE, text=True
+                    ) as proc:
+                        stdout, stderr = proc.communicate(script)
+                    matches = re.findall(r"game 0: (\d+) plies", stdout)
+                    if proc.returncode or len(matches) != a.games:
+                        raise RuntimeError(
+                            f"static worker {w} failed ({proc.returncode}): "
+                            f"{stderr[-1000:]} {stdout[-500:]}"
+                        )
+                    return sum(int(x) for x in matches), len(matches)
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=a.workers) as pool:
+                    wres = list(pool.map(run_static_worker, range(a.workers)))
+                total_plies = sum(x[0] for x in wres)
+                total_games = sum(x[1] for x in wres)
             else:
                 procs = []
                 for w in range(a.workers):
@@ -377,6 +537,57 @@ def main():
             say(f"[loop] iter {it}: {total_games} games, "
                 f"avg plies {total_plies / max(total_games, 1):.0f}, "
                 f"self-play {time.time() - t0:.0f}s")
+
+            # Update per-run start archive / frontier schedule / visited buffer.
+            if a.start_mode != "initial":
+                iter_records = []
+                for gf in sorted((games_dir / f"iter_{it:06d}").rglob("game_*.json")):
+                    try:
+                        iter_records.append(json.loads(gf.read_text()))
+                    except (json.JSONDecodeError, OSError):
+                        continue
+                n_dec = sum(
+                    1 for r in iter_records
+                    if not r.get("truncated", r.get("reason") in ("plycap", "game_plies"))
+                    and r.get("result") in (1, -1)
+                )
+                n_trunc = sum(
+                    1 for r in iter_records
+                    if r.get("truncated", r.get("reason") in ("plycap", "game_plies"))
+                )
+                hist_row = {
+                    "iter": it,
+                    "start_mode": a.start_mode,
+                    "frontier_d": frontier_d,
+                    "games": len(iter_records),
+                    "decisive": n_dec,
+                    "truncated": n_trunc,
+                }
+                if a.start_mode == "backward":
+                    added_sp = 0
+                    if not a.no_selfplay_archive:
+                        for r in iter_records:
+                            added_sp += archive.add_selfplay_game(r)
+                        archive.save_selfplay_state(selfplay_archive_path)
+                    next_d, grew = schedule.observe_iteration(it, iter_records)
+                    start_state_path.write_text(json.dumps({
+                        "start_mode": a.start_mode,
+                        "last_iter": it,
+                        "archive_ids": archive.archive_ids,
+                        "schedule": schedule.to_dict(),
+                    }, indent=2) + "\n")
+                    hist_row["selfplay_entries_added"] = added_sp
+                    hist_row["next_frontier_d"] = next_d
+                    hist_row["grew"] = grew
+                    if grew:
+                        say(f"[loop] iter {it}: adaptive frontier grew to D={next_d}")
+                elif a.start_mode == "visited":
+                    added_v = sum(visited_buf.add_game(r) for r in iter_records)
+                    visited_buf.save(visited_buf_path)
+                    hist_row["visited_added"] = added_v
+                    hist_row["visited_size"] = len(visited_buf)
+                with open(start_history_path, "a", encoding="utf-8") as hf:
+                    hf.write(json.dumps(hist_row) + "\n")
 
             t0 = time.time()
             cmd = [a.python, str(ROOT / "az/train.py"), "--games-dirs",

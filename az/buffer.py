@@ -386,6 +386,7 @@ class Buffer:
             if is_record_corrupt_or_interrupted(rec):
                 continue
             rec_truncated = is_record_truncated(rec)
+            start_ply = int(rec.get("start_ply", 0))
             t_sente = float("nan")
             if cap_score_max > 0 and rec.get("reason") == "plycap" and rec.get("final"):
                 t_sente = MT.cap_score(rec["initial"], rec["final"],
@@ -401,7 +402,8 @@ class Buffer:
                 z_sente = first["z"] if first.get("stm", 0) == 0 else 1.0 - first["z"]
                 if not np.isnan(t_sente):
                     z_sente = 0.5 + 0.5 * t_sente
-                st_rows = short_term_targets(rec["samples"], len(rec.get("moves", [])), z_sente)
+                st_rows = short_term_targets(
+                    rec["samples"], start_ply + len(rec.get("moves", [])), z_sente)
             td_rows = td_mask_rows = None
             if td_lambda is not None:
                 samples = rec["samples"]
@@ -413,7 +415,7 @@ class Buffer:
             fate_rows = None
             if fate_horizon > 0 and rec["samples"] and "moves" in rec and "initial" in rec:
                 fate_rows = piece_fate(rec["initial"], rec["moves"],
-                                       [x["ply"] for x in rec["samples"]],
+                                       [x["ply"] - start_ply for x in rec["samples"]],
                                        [x.get("stm", 0) for x in rec["samples"]], fate_horizon)
                 fate_rows = (np.packbits(fate_rows[0], axis=1), np.packbits(fate_rows[1], axis=1))
             kl = None
@@ -457,13 +459,13 @@ class Buffer:
                     self.td_wdl.append(nan_td)
                     self.td_mask.append(1.0)
                 self.mat_t.append(
-                    MT.change_target(balance, smp["ply"], smp.get("stm", 0), armies[init],
+                    MT.change_target(balance, smp["ply"] - start_ply, smp.get("stm", 0), armies[init],
                                      material_horizon, material_scale)
                     if balance else float("nan"))
                 self.st_t.append(st_rows[k] if st_rows is not None else nan_st)
                 self.fate_occ.append(fate_rows[0][k] if fate_rows is not None else no_fate)
                 self.fate_cap.append(fate_rows[1][k] if fate_rows is not None else no_fate)
-                self.opp.append(opponent_reply(rec["moves"], smp["ply"], smp.get("stm", 0))
+                self.opp.append(opponent_reply(rec["moves"], smp["ply"] - start_ply, smp.get("stm", 0))
                                 if opponent and "moves" in rec else -1)
                 self.surprise.append(kl[k] if kl is not None else np.nan)
                 if len(self.packed) >= max_positions:

@@ -15,7 +15,7 @@ def game_jobs(workers, games, seed, iteration):
             for w in range(workers) for g in range(games)]
 
 
-def run_dynamic(binary, ports, workers, games, seed, iteration, output, options):
+def run_dynamic(binary, ports, workers, games, seed, iteration, output, options, start_specs=None):
     # binary: the engine path, or a command list (path plus rule arguments)
     engine=[binary] if isinstance(binary,str) else list(binary)
     jobs=queue.Queue()
@@ -28,8 +28,15 @@ def run_dynamic(binary, ports, workers, games, seed, iteration, output, options)
             except queue.Empty:break
             directory=Path(output)/f'worker_{w:04d}'/f'game_{g:04d}'
             gid=f'it{iteration:06d}_w{w:04d}_g{g:04d}'
-            command=(f'selfplay --games 1 --seed {game_seed} --game-id {gid} --out {directory} '
-                     f'--eval pipe --port {ports[slot%len(ports)]} {options}\nquit\n')
+            prefix=''
+            start_flags=''
+            if start_specs is not None:
+                spec=start_specs[(w,g)]
+                if spec.use_history:
+                    prefix=spec.position_command()+'\n'
+                start_flags=' '+spec.selfplay_start_flags()
+            command=(f'{prefix}selfplay --games 1 --seed {game_seed} --game-id {gid} --out {directory} '
+                     f'--eval pipe --port {ports[slot%len(ports)]}{start_flags} {options}\nquit\n')
             try:
                 with subprocess.Popen(engine,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                                       stderr=subprocess.PIPE,text=True) as proc:

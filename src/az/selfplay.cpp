@@ -115,10 +115,29 @@ GameRecord playGame(const std::string& initialSfen, const SelfplayConfig& cfg,
     std::fprintf(stderr, "error: bad initial SFEN\n");
     return {};
   }
+  dai::Game game(start);
+  return playGame(game, {}, cfg, eval, /*preservePly=*/false);
+}
+
+GameRecord playGame(const dai::Game& startGame, const std::vector<uint64_t>& priorHashes,
+                    const SelfplayConfig& cfg, Evaluator& eval, bool preservePly) {
   std::mt19937_64 rng(cfg.seed);
 
+  dai::Game game = startGame;
+  std::vector<uint64_t> hashes = priorHashes;
+  const int basePly =
+      preservePly ? std::max(0, game.initial().moveNumber - 1) : 0;
+  const int startPlies = basePly + static_cast<int>(game.plies());
+
   GameRecord rec;
-  rec.initialSfen = initialSfen;
+  rec.initialSfen = dai::toSfen(game.current());
+  rec.rootSfen = dai::toSfen(game.initial());
+  for (const dai::Move& pm : game.moves()) rec.prefixMoves.push_back(dai::moveToUsi(pm));
+  rec.startPly = startPlies;
+  rec.startMode = cfg.startMode;
+  rec.startEntry = cfg.startEntry;
+  rec.startSource = cfg.startSource;
+  rec.startDistance = cfg.startDistance;
   rec.samplingPlies = cfg.tempPlies;
   rec.moveTempEarly = cfg.moveTempEarly;
   rec.moveTempLate = cfg.moveTempLate;
@@ -130,16 +149,22 @@ GameRecord playGame(const std::string& initialSfen, const SelfplayConfig& cfg,
   rec.fullSearchProb = cfg.fullSearchProb;
   rec.fastSims = cfg.fastSims;
   rec.plyCap = cfg.mcts.maxPlyCap;
+  rec.gamePlies = cfg.gamePlies;
   rec.mateNodes = cfg.mcts.rootMateNodes;
   rec.probeDepth = cfg.mcts.probeDepth;
   rec.probeNodes = cfg.mcts.probeNodes;
   rec.modelId = cfg.modelId;
   rec.gameId = cfg.gameId;
 
-  dai::Game game(start);
-  std::vector<uint64_t> hashes;  // gameKey() of the positions BEFORE now
-  Mcts mcts(cfg.mcts);
-  MctsConfig fastCfg = cfg.mcts;
+  MctsConfig mctsCfg = cfg.mcts;
+  if (cfg.gamePlies > 0) {
+    // Per-game ply budget counts from the start position and does not touch
+    // the encoder's global plyCap(). Ensure MCTS does not falsely treat
+    // positions past global maxPlyCap as immediate terminal draws.
+    mctsCfg.maxPlyCap = std::max(mctsCfg.maxPlyCap, startPlies + cfg.gamePlies);
+  }
+  Mcts mcts(mctsCfg);
+  MctsConfig fastCfg = mctsCfg;
   fastCfg.sims = std::max(1, cfg.fastSims);
   fastCfg.rootNoise = false;
   Mcts fast(fastCfg);
@@ -148,9 +173,10 @@ GameRecord playGame(const std::string& initialSfen, const SelfplayConfig& cfg,
 
   while (true) {
     const dai::Position& pos = game.current();
-    const int plies = static_cast<int>(game.plies());
+    const int played = static_cast<int>(rec.moves.size());
+    const int plies = startPlies + played;
     rec.material.push_back(dai::materialBalance(pos));  // src/material.h
-    // Adjudication: the game rules, then the ply cap.
+    // Adjudication: the game rules, then per-game ply budget or global ply cap.
     const dai::Status st = game.status();
     if (st.outcome != dai::Outcome::Ongoing) {
       rec.reason = reasonOf(st);
@@ -160,7 +186,14 @@ GameRecord playGame(const std::string& initialSfen, const SelfplayConfig& cfg,
       rec.truncated = false;
       break;
     }
-    if (plies >= cfg.mcts.maxPlyCap) {
+    if (cfg.gamePlies > 0) {
+      if (played >= cfg.gamePlies) {
+        rec.reason = "game_plies";
+        rec.result = 0;
+        rec.truncated = true;
+        break;
+      }
+    } else if (plies >= cfg.mcts.maxPlyCap) {
       rec.reason = "plycap";
       rec.result = 0;
       rec.truncated = true;
@@ -183,6 +216,7 @@ GameRecord playGame(const std::string& initialSfen, const SelfplayConfig& cfg,
     if (res.policy.empty()) {  // no legal moves (should be caught by status)
       rec.reason = "nomoves";
       rec.result = flip ? 1 : -1;
+      rec.truncated = false;
       break;
     }
 
@@ -211,7 +245,7 @@ GameRecord playGame(const std::string& initialSfen, const SelfplayConfig& cfg,
 
     // Choose the move: temperature sampling early, argmax later.
     const dai::Move chosen =
-        selectSelfplayMove(res, cfg.tempPlies, plies, rng, moveTemperature(cfg, plies));
+        selectSelfplayMove(res, cfg.tempPlies, played, rng, moveTemperature(cfg, played));
     const dai::Move real = flip ? dai::flipMove(chosen) : chosen;
     rec.moves.push_back(dai::moveToUsi(real));
     hashes.push_back(curKey);
@@ -240,13 +274,28 @@ void writeGameRecord(const GameRecord& rec, const std::string& path) {
     << ",\"scale\":" << rec.materialScale << "},\"capture_prior\":" << rec.capturePrior
     << ",\"root_policy_temperature\":" << rec.rootPolicyTemperature
     << ",\"full_search_prob\":" << rec.fullSearchProb << ",\"fast_sims\":" << rec.fastSims
-    << ",\"ply_cap\":" << rec.plyCap
+    << ",\"ply_cap\":" << rec.plyCap << ",\"game_plies\":" << rec.gamePlies
     << ",\"mate_nodes\":" << rec.mateNodes << ",\"probe_depth\":" << rec.probeDepth
     << ",\"probe_nodes\":" << rec.probeNodes << ",\"counter_strike\":\""
     << dai::counterStrikeName(dai::counterStrike()) << "\",\"promotion\":\""
     << dai::promotionRuleName(dai::promotionRule()) << "\"},\n";
   if (!rec.modelId.empty()) f << " \"model_id\": \"" << jsonEscape(rec.modelId) << "\",\n";
   if (!rec.gameId.empty()) f << " \"game_id\": \"" << jsonEscape(rec.gameId) << "\",\n";
+  f << " \"start_ply\": " << rec.startPly << ",\n";
+  f << " \"start\": {\"mode\": \"" << jsonEscape(rec.startMode) << "\", \"entry\": ";
+  if (rec.startEntry.empty()) f << "null";
+  else f << "\"" << jsonEscape(rec.startEntry) << "\"";
+  f << ", \"source\": \"" << jsonEscape(rec.startSource) << "\", \"distance\": ";
+  if (rec.startDistance < 0) f << "null";
+  else f << rec.startDistance;
+  f << ", \"ply\": " << rec.startPly << ", \"game_plies\": " << rec.gamePlies;
+  if (!rec.prefixMoves.empty()) {
+    f << ", \"root_sfen\": \"" << jsonEscape(rec.rootSfen) << "\", \"prefix_moves\": [";
+    for (size_t i = 0; i < rec.prefixMoves.size(); ++i)
+      f << (i ? ", " : "") << "\"" << rec.prefixMoves[i] << "\"";
+    f << "]";
+  }
+  f << "},\n";
   f << " \"mate_stats\": {\"root_mates\":" << rec.rootMates << ",\"probes\":" << rec.probes
     << ",\"probe_mates\":" << rec.probeMates << ",\"solver_nodes\":" << rec.solverNodes
     << "},\n";

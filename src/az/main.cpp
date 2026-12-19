@@ -141,13 +141,19 @@ int main(int argc, char** argv) {
       std::string evalKind = "random";
       az::SelfplayConfig cfg;
       std::string out = "az/data";
-      std::string startSfen = dai::kStartSfen;
+      std::string startKind = "startpos";
       for (size_t i = 1; i + 1 < tok.size(); i += 2) {
         if (tok[i] == "--games") games = std::stoi(tok[i + 1]);
-        else if (tok[i] == "--start") {  // startpos | position (the `position` command's)
-          if (tok[i + 1] == "position") startSfen = dai::toSfen(game.current());
-          else if (tok[i + 1] != "startpos") fatal("--start must be startpos or position");
+        else if (tok[i] == "--start") {  // startpos | position | history
+          startKind = tok[i + 1];
+          if (startKind != "startpos" && startKind != "position" && startKind != "history")
+            fatal("--start must be startpos, position or history");
         }
+        else if (tok[i] == "--game-plies") cfg.gamePlies = std::stoi(tok[i + 1]);
+        else if (tok[i] == "--start-mode") cfg.startMode = tok[i + 1];
+        else if (tok[i] == "--start-entry") cfg.startEntry = tok[i + 1];
+        else if (tok[i] == "--start-source") cfg.startSource = tok[i + 1];
+        else if (tok[i] == "--start-distance") cfg.startDistance = std::stoi(tok[i + 1]);
         else if (tok[i] == "--sims") cfg.sims = std::stoi(tok[i + 1]);
         else if (tok[i] == "--batch") cfg.batchSize = std::stoi(tok[i + 1]);
         else if (tok[i] == "--temp-plies") cfg.tempPlies = std::stoi(tok[i + 1]);
@@ -171,6 +177,7 @@ int main(int argc, char** argv) {
         else if (tok[i] == "--game-id") cfg.gameId = tok[i + 1];
         else fatal("unknown selfplay option: " + tok[i]);
       }
+      if (cfg.gamePlies < 0) fatal("--game-plies must be nonnegative");
       if (cfg.tempPlies < -1) fatal("--temp-plies must be -1 (all moves) or nonnegative");
       if (!(cfg.moveTempEarly > 0.f && cfg.moveTempLate > 0.f && cfg.moveTempHalflife > 0.f) ||
           !std::isfinite(cfg.moveTempEarly) || !std::isfinite(cfg.moveTempLate) ||
@@ -205,7 +212,12 @@ int main(int argc, char** argv) {
         } else {
           cfg.gameId = baseGameId + "_" + std::to_string(g);
         }
-        const az::GameRecord rec = az::playGame(startSfen, cfg, *evalp);
+        const az::GameRecord rec =
+            startKind == "history"
+                ? az::playGame(game, hashes, cfg, *evalp, /*preservePly=*/true)
+                : az::playGame(startKind == "position" ? dai::toSfen(game.current())
+                                                       : dai::kStartSfen,
+                               cfg, *evalp);
         char name[512];
         std::snprintf(name, sizeof(name), "%s/game_%ld_%04d.json", out.c_str(),
                       static_cast<long>(::getpid()), g);
