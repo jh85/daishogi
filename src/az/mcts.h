@@ -38,6 +38,7 @@
 #include <memory>
 
 #include "../mate.h"
+#include "../movegen.h"
 #include "../position.h"
 #include "encode.h"
 
@@ -230,19 +231,9 @@ inline uint64_t gameKey(const dai::Position& pos) { return pos.key(); }
 // move's view: -1 ongoing, 0 the side to move has lost, 1 it has won.
 int positionResult(const dai::Position& pos);
 
-// A legal move (from `legal`, the side to move's legal moves) that captures
-// the opponent's last royal, i.e. wins the game at once. The search treats
-// such positions as proven wins and plays such a root move directly: with a
-// learned prior and the in-tree FPU reduction, a single capturing reply
-// among ~100 is otherwise easily never visited, and the search walks into
-// king captures (see az/README.md, run2).
-bool findRoyalCapture(const dai::Position& pos, const std::vector<dai::Move>& legal,
-                      dai::Move* out = nullptr);
-
-// True if after `m` the opponent has a legal reply that captures the mover's
-// last royal. False if the game already ended, the mover has no royal or `m`
-// itself captures the opponent's last royal.
-bool hangsLastRoyal(const dai::Position& pos, const dai::Move& m);
+// Shared with src/movegen.h (used by both MCTS and `daishogi play`).
+using dai::findRoyalCapture;
+using dai::hangsLastRoyal;
 
 // Material value of a position for the side to move, in [0, 1] like a
 // leaf value: 0.5 + 0.5 * tanh(x / scale), where x is the material balance

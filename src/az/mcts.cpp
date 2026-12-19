@@ -20,47 +20,6 @@ int positionResult(const dai::Position& pos) {
   return -1;
 }
 
-bool findRoyalCapture(const dai::Position& pos, const std::vector<dai::Move>& legal,
-                      dai::Move* out) {
-  const dai::Color them = ~pos.sideToMove;
-  if (pos.royals(them) == 0) return false;
-  auto theirs = [&](int16_t s) {
-    if (s == dai::kNoSquare) return false;
-    const dai::Piece p = pos.board[s];
-    return p && dai::colorOf(p) == them && dai::info(dai::kindOf(p)).royal;
-  };
-  for (const dai::Move& m : legal) {
-    if (!theirs(m.to) && !theirs(m.mid)) continue;  // captures no royal
-    dai::Position after = pos;
-    after.apply(m);
-    if (after.royals(them) == 0) {
-      if (out) *out = m;
-      return true;
-    }
-  }
-  return false;
-}
-
-bool hangsLastRoyal(const dai::Position& pos, const dai::Move& m) {
-  const dai::Color us = pos.sideToMove;
-  dai::Position child = pos;
-  child.apply(m);
-  if (child.royals(us) == 0 || child.royals(~us) == 0) return false;
-  if (positionResult(child) >= 0) return false;
-  auto ours = [&](int16_t s) {
-    if (s == dai::kNoSquare) return false;
-    const dai::Piece p = child.board[s];
-    return p && dai::colorOf(p) == us && dai::info(dai::kindOf(p)).royal;
-  };
-  for (const dai::Move& r : dai::generateLegal(child)) {
-    if (!ours(r.to) && !ours(r.mid)) continue;  // captures no royal of ours
-    dai::Position after = child;
-    after.apply(r);
-    if (after.royals(us) == 0) return true;
-  }
-  return false;
-}
-
 namespace {
 
 int priorOccurrences(uint64_t hash, const std::vector<uint64_t>& gameHashes,

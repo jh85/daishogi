@@ -228,4 +228,85 @@ uint64_t perft(const Position& pos, int depth) {
   return n;
 }
 
+bool capturesLastRoyal(const Position& pos, const Move& m) {
+  const Color them = ~pos.sideToMove;
+  if (pos.royals(them) == 0) return false;
+  auto theirs = [&](int16_t s) {
+    if (s == kNoSquare) return false;
+    const Piece p = pos.board[s];
+    return p && colorOf(p) == them && info(kindOf(p)).royal;
+  };
+  if (!theirs(m.to) && !theirs(m.mid)) return false;
+  Position after = pos;
+  after.apply(m);
+  return after.royals(them) == 0;
+}
+
+bool findRoyalCapture(const Position& pos, const std::vector<Move>& legal, Move* out) {
+  const Color them = ~pos.sideToMove;
+  if (pos.royals(them) == 0) return false;
+  for (const Move& m : legal) {
+    if (capturesLastRoyal(pos, m)) {
+      if (out) *out = m;
+      return true;
+    }
+  }
+  return false;
+}
+
+std::vector<Move> royalCaptures(const Position& pos, const std::vector<Move>& legal) {
+  std::vector<Move> out;
+  const Color them = ~pos.sideToMove;
+  if (pos.royals(them) == 0) return out;
+  for (const Move& m : legal)
+    if (capturesLastRoyal(pos, m)) out.push_back(m);
+  return out;
+}
+
+bool hangsLastRoyal(const Position& pos, const Move& m) {
+  const Color us = pos.sideToMove;
+  Position child = pos;
+  child.apply(m);
+  int royalCount = 0;
+  int royalSq = kNoSquare;
+  for (int s = 0; s < kSquares; ++s) {
+    const Piece p = child.board[s];
+    if (p && colorOf(p) == us && info(kindOf(p)).royal) {
+      ++royalCount;
+      royalSq = s;
+    }
+  }
+  if (royalCount == 0 || royalCount > 2 || child.royals(~us) == 0) return false;
+  // Exact fast filter for a single royal: the opponent can capture royalSq
+  // only if either a piece directly attacks royalSq, or a two-step lion-power
+  // piece (Lion, LionO, HornedFalcon, SoaringEagle) stands within Chebyshev
+  // distance 2 of royalSq.
+  if (royalCount == 1) {
+    const Color them = ~us;
+    bool threatened = attackedBy(child, them, royalSq, kNoSquare);
+    if (!threatened) {
+      const int rx = sqX(royalSq), ry = sqY(royalSq);
+      for (int dy = -2; dy <= 2 && !threatened; ++dy) {
+        const int y = ry + dy;
+        if (y < 0 || y >= kRanks) continue;
+        for (int dx = -2; dx <= 2; ++dx) {
+          const int x = rx + dx;
+          if (x < 0 || x >= kFiles) continue;
+          const Piece p = child.board[makeSq(x, y)];
+          if (!p || colorOf(p) != them) continue;
+          const Kind k = kindOf(p);
+          if (k == Lion || k == LionO || k == HornedFalcon || k == SoaringEagle) {
+            threatened = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!threatened) return false;
+  }
+  const std::vector<Move> replies = generateLegal(child);
+  if (replies.empty()) return false;
+  return findRoyalCapture(child, replies);
+}
+
 }  // namespace dai

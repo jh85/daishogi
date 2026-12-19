@@ -4,7 +4,7 @@
 //   daishogi perft  DEPTH [SFEN|startpos] [--divide]
 //   daishogi show   [SFEN|startpos] [USI moves...]   print a diagram
 //   daishogi play   [--seed N] [--games N] [--max-plies N] [--sfen SFEN]
-//                   [--quiet] [--show]               random vs random
+//                   [--policy uniform|attack|safe] [--quiet] [--show]  random vs random
 //   daishogi batch                                   line protocol on stdin
 //
 // Any command also takes --counter-strike all|lishogi|jcsa: the 先獅子
@@ -54,17 +54,58 @@ class Rng {
   uint64_t s_;
 };
 
-// A player that picks uniformly at random among the legal moves.
+enum class PlayPolicy { Uniform, Attack, Safe };
+
+const char* policyName(PlayPolicy p) {
+  switch (p) {
+    case PlayPolicy::Attack: return "attack";
+    case PlayPolicy::Safe: return "safe";
+    default: return "uniform";
+  }
+}
+
+bool parsePolicy(const std::string& s, PlayPolicy& out) {
+  if (s == "uniform") out = PlayPolicy::Uniform;
+  else if (s == "attack") out = PlayPolicy::Attack;
+  else if (s == "safe") out = PlayPolicy::Safe;
+  else return false;
+  return true;
+}
+
+// A player that picks according to the configured random-play policy.
 class RandomPlayer {
  public:
-  explicit RandomPlayer(uint64_t seed) : rng_(seed) {}
-  Move choose(const std::vector<Move>& legal) {
+  explicit RandomPlayer(uint64_t seed, PlayPolicy policy = PlayPolicy::Uniform)
+      : rng_(seed), policy_(policy) {}
+  Move choose(const Position& pos, const std::vector<Move>& legal) {
+    if (policy_ == PlayPolicy::Uniform) return legal[rng_.below(legal.size())];
+    const std::vector<Move> caps = royalCaptures(pos, legal);
+    if (!caps.empty()) return caps[rng_.below(caps.size())];
+    if (policy_ == PlayPolicy::Attack) return legal[rng_.below(legal.size())];
+    // Safe: sample uniformly without replacement until a non-hanging move is
+    // found (mathematically identical to uniform over all safe moves).
+    std::vector<Move> pool = legal;
+    for (size_t rem = pool.size(); rem > 0; --rem) {
+      const size_t idx = static_cast<size_t>(rng_.below(rem));
+      const Move m = pool[idx];
+      if (!hangsLastRoyal(pos, m)) return m;
+      pool[idx] = pool[rem - 1];
+    }
     return legal[rng_.below(legal.size())];
   }
 
  private:
   Rng rng_;
+  PlayPolicy policy_;
 };
+
+bool hasNoSafeMove(const Position& pos) {
+  const std::vector<Move> legal = generateLegal(pos);
+  if (legal.empty() || findRoyalCapture(pos, legal)) return false;
+  for (const Move& m : legal)
+    if (!hangsLastRoyal(pos, m)) return false;
+  return true;
+}
 
 [[noreturn]] void die(const std::string& msg) {
   std::cerr << "error: " << msg << "\n";
@@ -197,6 +238,7 @@ int cmdPlay(const std::vector<std::string>& args) {
   long maxPlies = 0;  // 0 = no limit
   bool quiet = false, show = false;
   std::string sfen = kStartSfen;
+  PlayPolicy policy = PlayPolicy::Uniform;
   for (size_t i = 1; i < args.size(); ++i) {
     const std::string& a = args[i];
     auto value = [&]() -> std::string {
@@ -207,17 +249,23 @@ int cmdPlay(const std::vector<std::string>& args) {
     else if (a == "--games") games = std::atoi(value().c_str());
     else if (a == "--max-plies") maxPlies = std::atol(value().c_str());
     else if (a == "--sfen") sfen = value();
+    else if (a == "--policy") {
+      const std::string p = value();
+      if (!parsePolicy(p, policy)) die("--policy must be uniform, attack or safe");
+    }
     else if (a == "--quiet") quiet = true;
     else if (a == "--show") show = true;
     else die("unknown option " + a);
   }
   const Position start = parsePositionArg(sfen);
   std::map<std::string, int> tally;
+  int trueMates = 0;
   for (int g = 0; g < games; ++g) {
     const uint64_t gameSeed = seed + static_cast<uint64_t>(g);
     // Each player draws from its own stream derived from the game seed.
     Rng derive(gameSeed);
-    RandomPlayer players[2] = {RandomPlayer(derive.next()), RandomPlayer(derive.next())};
+    RandomPlayer players[2] = {RandomPlayer(derive.next(), policy),
+                               RandomPlayer(derive.next(), policy)};
     Game game(start);
     Status st;
     bool cutoff = false;
@@ -229,23 +277,41 @@ int cmdPlay(const std::vector<std::string>& args) {
         break;
       }
       const std::vector<Move> legal = game.legalMoves();
-      game.playUnchecked(players[game.current().sideToMove].choose(legal));
+      game.playUnchecked(players[game.current().sideToMove].choose(game.current(), legal));
     }
     const std::string result = cutoff ? "cutoff (move limit reached; test cutoff, not a game result)"
                                       : describe(st);
     ++tally[cutoff ? "cutoff" : statusToken(st)];
+    bool loserNoSafeD2 = false;
+    bool trueMate = false;
+    if (policy != PlayPolicy::Uniform && !cutoff && st.reason == EndReason::RoyalsCaptured &&
+        game.plies() >= 2) {
+      loserNoSafeD2 = hasNoSafeMove(game.at(game.plies() - 2));
+      trueMate = loserNoSafeD2;
+      if (trueMate) ++trueMates;
+    }
     std::cout << "game " << g + 1 << " seed " << gameSeed << ": " << result
-              << " after " << game.plies() << " plies\n";
+              << " after " << game.plies() << " plies";
+    if (policy == PlayPolicy::Safe && !cutoff && st.reason == EndReason::RoyalsCaptured) {
+      std::cout << " [loser_no_safe_d2=" << (loserNoSafeD2 ? "true" : "false") << "]";
+    }
+    std::cout << "\n";
     if (!quiet) {
       std::cout << "sfen " << toSfen(game.initial()) << "\n";
       std::cout << "moves " << joinMoves(game.moves()) << "\n";
       std::cout << "final " << toSfen(game.current()) << "\n";
+      if (policy != PlayPolicy::Uniform) {
+        std::cout << "ending policy=" << policyName(policy)
+                  << " true_mate=" << (trueMate ? 1 : 0)
+                  << " loser_no_safe_d2=" << (loserNoSafeD2 ? 1 : 0) << "\n";
+      }
     }
     if (show) std::cout << diagram(game.current());
   }
   if (games > 1) {
     std::cout << "summary:";
     for (const auto& [k, v] : tally) std::cout << " [" << k << "] " << v;
+    if (policy == PlayPolicy::Safe) std::cout << " [true_mate] " << trueMates;
     std::cout << "\n";
   }
   return 0;
@@ -320,6 +386,17 @@ int cmdBatch() {
       std::cout << "sfen " << toSfen(game->current()) << std::endl;
     } else if (cmd == "status") {
       std::cout << "status " << statusToken(game->status()) << std::endl;
+    } else if (cmd == "royal-status") {
+      const Position& p = game->current();
+      const std::vector<Move> legal = game->legalMoves();
+      const bool cap = findRoyalCapture(p, legal);
+      size_t safe = 0;
+      if (!cap) {
+        for (const Move& m : legal)
+          if (!hangsLastRoyal(p, m)) ++safe;
+      }
+      std::cout << "royal-status capture=" << (cap ? 1 : 0)
+                << " safe_moves=" << safe << " legal_moves=" << legal.size() << std::endl;
     } else if (cmd == "move" && tok.size() == 2) {
       Move m;
       if (!parseUsi(tok[1], m)) std::cout << "error unparsable move" << std::endl;
@@ -349,7 +426,7 @@ void usage() {
       "  daishogi moves  [SFEN|startpos] [USI moves...]\n"
       "  daishogi perft  DEPTH [SFEN|startpos] [USI moves...] [--divide]\n"
       "  daishogi show   [SFEN|startpos] [USI moves...]\n"
-      "  daishogi play   [--seed N] [--games N] [--max-plies N] [--sfen SFEN] [--quiet] [--show]\n"
+      "  daishogi play   [--seed N] [--games N] [--max-plies N] [--sfen SFEN] [--policy uniform|attack|safe] [--quiet] [--show]\n"
       "  daishogi batch  (line protocol on stdin, see README.md)\n";
 }
 

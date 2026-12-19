@@ -35,6 +35,7 @@ class Game {
 
   const Position& current() const { return history_.back(); }
   const Position& initial() const { return history_.front(); }
+  const Position& at(size_t ply) const { return history_.at(ply); }
   const std::vector<Move>& moves() const { return moves_; }
   size_t plies() const { return moves_.size(); }
 
