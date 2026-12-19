@@ -81,7 +81,7 @@ az-test: $(BIN) $(AZBIN) $(AZTESTS) $(MATETEST)
 	  tests/az/material_test.py tests/az/puzzle_test.py tests/az/value_fraction_test.py \
 	  tests/az/material_head_test.py tests/az/ply_cap_test.py tests/az/wheels_test.py \
 	  tests/az/short_term_test.py tests/az/katago_aux_test.py tests/az/td_lambda_test.py \
-	  tests/az/start_archive_test.py tests/az/experiment_test.py
+	  tests/az/start_archive_test.py tests/az/experiment_test.py tests/az/measure_experiment_test.py
 	$(AZPY) tests/az/encode_test.py
 	$(AZPY) tests/az/selfplay_test.py
 	$(AZPY) tests/az/selfplay_test.py --full-prob 0.25

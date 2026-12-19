@@ -1,0 +1,72 @@
+"""Tests for Stage 4: distance probe, strength evaluation, self-play breakdown,
+pooled evaluation probe, accounting, paired differences, and CSV/JSON export."""
+import csv
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "az"))
+import measure_experiment as ME  # noqa: E402
+
+
+class MeasureExperimentTest(unittest.TestCase):
+    def test_end_to_end_measure_and_summarize(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Run A, C, A-initial for 1 tiny iteration on CPU, then measure & summarize.
+            cmd = [
+                sys.executable, str(ROOT / "az/experiment.py"),
+                "--exp-dir", tmp, "--runs", "A", "C", "A-initial", "--seeds", "1",
+                "--smoke", "--cpu",
+                "--d-model", "16", "--blocks", "1", "--heads", "4",
+                "--workers", "2", "--games", "2", "--sims", "4", "--batch", "4",
+                "--train-steps", "2", "--train-batch", "4", "--iterations", "1",
+                "--ply-cap", "24", "--game-plies", "10", "--skip-plies", "0",
+                "--archive-games", "8", "--archive-d-max", "16",
+                "--start-d0", "4", "--start-d-max", "8", "--start-ramp-iters", "2",
+            ]
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+            self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
+
+            mcmd = [
+                sys.executable, str(ROOT / "az/measure_experiment.py"),
+                "--exp-dir", tmp, "--eval-games", "2", "--eval-sims", "4",
+                "--eval-batch", "4", "--eval-mate-nodes", "100",
+                "--eval-probe-depth", "2", "--eval-probe-nodes", "100",
+                "--cpu",
+            ]
+            rm = subprocess.run(mcmd, capture_output=True, text=True, timeout=240)
+            self.assertEqual(rm.returncode, 0, rm.stdout[-2000:] + rm.stderr[-2000:])
+
+            sdir = Path(tmp) / "summary"
+            summary = json.loads((sdir / "summary.json").read_text())
+            # Archive generation time reported separately
+            self.assertIn("archive_generation_seconds", summary["experiment"])
+            self.assertGreater(summary["probes"]["random_probe"]["positions"], 0)
+            # Check iteration 0 (completed_iters=0) AND iteration 1 (completed_iters=1) included
+            iters_seen = sorted(set(x["completed_iters"] for x in summary["random_probe_results"]))
+            self.assertEqual(iters_seen, [0, 1])
+            # Both solver OFF and ON strength results recorded
+            solvers_seen = sorted(set(x["solver"] for x in summary["strength_results"]))
+            self.assertEqual(solvers_seen, ["off", "on"])
+            # Paired differences between start modes (A - A-initial) and targets (C - A)
+            comps = set(x["comparison"] for x in summary["paired_differences"])
+            self.assertIn("A - A-initial", comps)
+            self.assertIn("C - A", comps)
+            # All 7 CSVs exist and are valid CSV
+            for fname in (
+                "runs_per_seed.csv", "selfplay_by_iter.csv",
+                "selfplay_by_source_distance.csv", "random_probe.csv",
+                "eval_probe.csv", "strength.csv", "paired_differences.csv",
+            ):
+                p = sdir / fname
+                self.assertTrue(p.exists(), fname)
+                with open(p, "r", encoding="utf-8") as f:
+                    list(csv.reader(f))
+
+
+if __name__ == "__main__":
+    unittest.main()
