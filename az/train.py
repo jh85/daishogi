@@ -79,7 +79,16 @@ def main():
                          "1e-4 floor; 0 = decay over this run's --steps "
                          "(degenerates to constant 1e-4 once step0 > warmup)")
     ap.add_argument("--value-target",
-                    choices=["z", "softz", "a0gb", "blend", "td"], default="blend")
+                    choices=["z", "softz", "a0gb", "blend", "td", "outcome", "td-lambda"],
+                    default="blend")
+    ap.add_argument("--td-lambda", type=float, default=0.9,
+                    help="--value-target td-lambda: lambda in [0, 1]")
+    ap.add_argument("--td-source", choices=["search", "network"], default="search",
+                    help="--value-target td-lambda: bootstrap source (search rootq or raw network WDL)")
+    ap.add_argument("--mask-truncated", action="store_true",
+                    help="mask value loss on truncated games (always on for --value-target outcome)")
+    ap.add_argument("--skip-plies", type=int, default=4,
+                    help="skip samples with ply < skip-plies when loading the buffer")
     ap.add_argument("--td-horizon", type=int, default=256,
                     help="--value-target td: the short-term horizon (az/buffer.py) mixed in")
     ap.add_argument("--lam", type=float, default=0.5,
@@ -147,6 +156,10 @@ def main():
     if a.short_term_weight < 0 or a.soft_policy_weight < 0 or a.soft_policy_temp <= 0:
         ap.error("--short-term-weight and --soft-policy-weight must be >= 0, "
                  "--soft-policy-temp positive")
+    if not np.isfinite(a.td_lambda) or not (0.0 <= a.td_lambda <= 1.0):
+        ap.error("--td-lambda must be finite and in [0, 1]")
+    if a.skip_plies < 0:
+        ap.error("--skip-plies must be nonnegative")
 
     torch.manual_seed(a.seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -189,12 +202,15 @@ def main():
     use_fate = a.fate_weight > 0
     use_opp = a.opponent_weight > 0
     use_aux = use_st or use_soft or use_fate or use_opp
-    buf = B.Buffer(a.games_dirs, a.max_positions, sample_fraction=a.sample_fraction,
+    buf = B.Buffer(a.games_dirs, a.max_positions, skip_plies=a.skip_plies,
+                   sample_fraction=a.sample_fraction,
                    cap_score_max=a.cap_score_max, cap_score_scale=a.cap_score_scale,
                    material_horizon=a.material_horizon if use_mat else 0,
                    material_scale=a.material_scale, short_term=use_st or a.value_target == "td",
                    fate_horizon=a.fate_horizon if use_fate else 0, opponent=use_opp,
-                   surprise=a.surprise_weight > 0)
+                   surprise=a.surprise_weight > 0,
+                   td_lambda=a.td_lambda if a.value_target == "td-lambda" else None,
+                   td_source=a.td_source)
     print(f"[train] buffer: {len(buf)} positions", flush=True)
     if use_mat:
         have = np.isfinite(buf.mat_t)
@@ -231,7 +247,19 @@ def main():
         print("[train] not enough data", flush=True)
         return 1
     wdl_targets = buf.value_targets(a.value_target, a.lam, a.td_horizon)
-    if a.value_target != "z":
+    wdl_mask = buf.value_mask(a.value_target, mask_truncated=a.mask_truncated)
+    n_unmasked = int((wdl_mask > 0).sum())
+    if a.value_target == "td-lambda":
+        valid = wdl_mask > 0
+        mean_wdl = np.round(wdl_targets[valid].mean(0), 3) if valid.any() else np.zeros(3)
+        print(f"[train] value target td-lambda (td_lambda {a.td_lambda}, source {a.td_source}): "
+              f"unmasked {n_unmasked}/{len(buf)}, mean WDL {mean_wdl}", flush=True)
+    elif a.value_target == "outcome" or a.mask_truncated:
+        valid = wdl_mask > 0
+        mean_wdl = np.round(wdl_targets[valid].mean(0), 3) if valid.any() else np.zeros(3)
+        print(f"[train] value target {a.value_target} (mask_truncated=True): "
+              f"unmasked {n_unmasked}/{len(buf)}, mean WDL {mean_wdl}", flush=True)
+    elif a.value_target != "z":
         print(f"[train] value target {a.value_target} (lam {a.lam}"
               + (f", horizon {a.td_horizon}" if a.value_target == "td" else "")
               + f"): mean WDL {np.round(wdl_targets.mean(0), 3)}", flush=True)
@@ -285,7 +313,11 @@ def main():
             opp_idx = torch.from_numpy(np.maximum(to, 0)).to(device)
         planes = M.unpack_batch_device(packed.tobytes(), prog, device)
         target_v = torch.from_numpy(tv).to(device)
-        vrows = torch.from_numpy(value_rows(rng, n_game, a.batch, a.value_fraction)).to(device)
+        row_vmask = np.ones(a.batch, dtype=np.float32)
+        row_vmask[:n_game] = wdl_mask[idx]
+        vrows = torch.from_numpy(
+            value_rows(rng, n_game, a.batch, a.value_fraction) * row_vmask
+        ).to(device)
 
         with amp():
             if use_aux:

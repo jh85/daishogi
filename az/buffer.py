@@ -22,6 +22,191 @@ import material as MT
 import model as M
 
 SHORT_TERM_HORIZONS = (16, 64, 256)   # plies; one per model.SHORT_TERM_HEADS
+TRUNCATION_REASONS = frozenset({"plycap", "game_plies", "budget", "truncated"})
+INTERRUPTED_REASONS = frozenset({"interrupted", "aborted", "error"})
+
+
+def is_record_truncated(rec):
+    """True if a self-play record ended by truncation (ply cap or per-game ply
+    budget) rather than a rules outcome (royal capture, no moves, repetition,
+    perpetual check)."""
+    if "truncated" in rec:
+        return bool(rec["truncated"])
+    return rec.get("reason") in TRUNCATION_REASONS
+
+
+def is_record_corrupt_or_interrupted(rec):
+    """True for malformed, interrupted or aborted records that must be excluded."""
+    if not isinstance(rec, dict):
+        return True
+    if not isinstance(rec.get("samples"), list):
+        return True
+    if rec.get("interrupted") or rec.get("reason") in INTERRUPTED_REASONS:
+        return True
+    return False
+
+
+def _validate_wdl_rows(arr, name, ctx=""):
+    arr = np.asarray(arr, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[1] != 3 or arr.shape[0] == 0:
+        raise ValueError(f"{ctx}{name} must have shape (T, 3) with T > 0, got {arr.shape}")
+    if not np.isfinite(arr).all():
+        raise ValueError(f"{ctx}{name} contains non-finite values")
+    if (arr < -1e-6).any():
+        raise ValueError(f"{ctx}{name} contains negative probabilities")
+    sums = arr.sum(axis=1)
+    if (np.abs(sums - 1.0) > 1e-3).any():
+        raise ValueError(f"{ctx}{name} rows must sum to 1 (got min={sums.min():.6f}, max={sums.max():.6f})")
+    arr = np.clip(arr, 0.0, None)
+    arr = arr / arr.sum(axis=1, keepdims=True)
+    return arr
+
+
+def lambda_targets(x, stm, last_wdl, lam=0.9):
+    """Network source TD(lambda) targets for one game trajectory.
+
+    x[t] is the raw pre-search WDL output [win, draw, loss] at s[t] from stm[t]'s
+    perspective. last_wdl is the observed rules outcome from stm[-1]'s perspective,
+    or None for a truncated game (bootstraps from x[-1], which should be masked
+    in the value loss). Gamma = 1, intermediate rewards = 0, no horizon cutoff.
+    """
+    if not np.isfinite(lam) or not (0.0 <= lam <= 1.0):
+        raise ValueError(f"lam must be finite and in [0, 1], got {lam!r}")
+    x = _validate_wdl_rows(x, "x")
+    stm = np.asarray(stm)
+    T = len(stm)
+    if stm.ndim != 1 or T == 0 or x.shape != (T, 3):
+        raise ValueError(f"stm/x shape mismatch: stm {stm.shape}, x {x.shape}")
+    if not np.isin(stm, (0, 1)).all():
+        raise ValueError("stm values must be 0 (sente) or 1 (gote)")
+    if last_wdl is not None:
+        last_wdl = _validate_wdl_rows(np.asarray(last_wdl, dtype=np.float64).reshape(1, 3),
+                                      "last_wdl")[0]
+    y = np.empty_like(x)
+    y[-1] = x[-1] if last_wdl is None else last_wdl   # None: truncated game
+    for t in range(T - 2, -1, -1):
+        future = (1.0 - lam) * x[t + 1] + lam * y[t + 1]
+        # Swap win and loss when the player changes. Draw stays in the middle.
+        y[t] = future[::-1] if stm[t] != stm[t + 1] else future
+    return y
+
+
+def search_targets(q, stm, last_wdl, lam=0.9):
+    """Search source TD(lambda) targets for one game trajectory.
+
+    q[t] is the root search value (rootq) at s[t] in [0, 1], stm[t]'s perspective.
+    The position's own root value has weight (1 - lam), matching short_term_targets.
+    """
+    if not np.isfinite(lam) or not (0.0 <= lam <= 1.0):
+        raise ValueError(f"lam must be finite and in [0, 1], got {lam!r}")
+    q = np.asarray(q, dtype=np.float64)
+    if q.ndim != 1 or len(q) == 0:
+        raise ValueError(f"q must be 1D non-empty, got shape {q.shape}")
+    if not np.isfinite(q).all():
+        raise ValueError("q contains non-finite values")
+    if (q < -1e-6).any() or (q > 1.0 + 1e-6).any():
+        raise ValueError(f"q values must be in [0, 1], got [{q.min()}, {q.max()}]")
+    q = np.clip(q, 0.0, 1.0)
+    c = np.stack([q, np.zeros_like(q), 1.0 - q], axis=1)
+    return (1.0 - lam) * c + lam * lambda_targets(c, stm, last_wdl, lam)
+
+
+def td_lambda_targets(rec, lam=0.9, source="search", path=None):
+    """Compute frozen TD(lambda) value targets and per-ply value-loss masks for
+    one complete self-play game record BEFORE any ply skipping, subsampling,
+    replay trimming, or shuffling.
+
+    Returns (targets (T, 3) float32, mask (T,) float32).
+    Raises ValueError with an actionable message on incomplete or misaligned data.
+    """
+    ctx = f"{path}: " if path else ""
+    if not np.isfinite(lam) or not (0.0 <= lam <= 1.0):
+        raise ValueError(f"{ctx}--td-lambda must be finite and in [0, 1], got {lam!r}")
+    if source not in ("search", "network"):
+        raise ValueError(f"{ctx}--td-source must be 'search' or 'network', got {source!r}")
+    samples = rec.get("samples")
+    if not isinstance(samples, list) or len(samples) == 0:
+        raise ValueError(f"{ctx}missing or empty samples list for td-lambda")
+    T = len(samples)
+    plies = []
+    stm = []
+    for k, s in enumerate(samples):
+        if "ply" not in s or "stm" not in s:
+            raise ValueError(f"{ctx}sample {k} missing 'ply' or 'stm'")
+        p = int(s["ply"])
+        st = int(s["stm"])
+        if st not in (0, 1):
+            raise ValueError(f"{ctx}sample {k} has invalid stm {st!r}")
+        plies.append(p)
+        stm.append(st)
+    if "moves" in rec:
+        moves = rec["moves"]
+        if len(samples) != len(moves):
+            raise ValueError(
+                f"{ctx}incomplete or misaligned game for td-lambda: {len(samples)} samples "
+                f"for {len(moves)} moves (every ply needs a sample; use --full-prob 1.0)")
+        start_ply = int(rec.get("start_ply", 0))
+        expected = list(range(start_ply, start_ply + len(moves)))
+        if plies != expected:
+            raise ValueError(
+                f"{ctx}misaligned sample plies for td-lambda: expected consecutive plies "
+                f"{expected[0]}..{expected[-1]}, got {plies[:5]}..{plies[-5:]}")
+    else:
+        expected = list(range(plies[0], plies[0] + T))
+        if plies != expected:
+            raise ValueError(
+                f"{ctx}non-consecutive sample plies for td-lambda: expected "
+                f"{expected[0]}..{expected[-1]}")
+
+    truncated = is_record_truncated(rec)
+    if truncated:
+        last_wdl = None
+    else:
+        if "outcome" in rec and rec["outcome"] is not None:
+            outcome = rec["outcome"]
+        elif "result" in rec:
+            outcome = rec["result"]
+        else:
+            raise ValueError(f"{ctx}non-truncated game missing 'outcome'/'result'")
+        if outcome not in (-1, 0, 1):
+            raise ValueError(f"{ctx}invalid game outcome {outcome!r}")
+        if outcome == 0:
+            last_wdl = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        else:
+            last_won = (stm[-1] == 0 and outcome == 1) or (stm[-1] == 1 and outcome == -1)
+            last_wdl = np.array([1.0, 0.0, 0.0] if last_won else [0.0, 0.0, 1.0],
+                                dtype=np.float64)
+
+    mask = np.ones(T, dtype=np.float32)
+    if source == "search":
+        q = []
+        for k, s in enumerate(samples):
+            if "rootq" not in s:
+                raise ValueError(f"{ctx}sample {k} (ply {plies[k]}) missing 'rootq'")
+            q.append(s["rootq"])
+        try:
+            y = search_targets(q, stm, last_wdl, lam=lam)
+        except ValueError as e:
+            raise ValueError(f"{ctx}{e}") from e
+    else:
+        x = []
+        for k, s in enumerate(samples):
+            if "net_wdl" not in s:
+                raise ValueError(
+                    f"{ctx}sample {k} (ply {plies[k]}) missing 'net_wdl' (raw pre-search WDL "
+                    f"required for --td-source network)")
+            row = s["net_wdl"]
+            if not isinstance(row, (list, tuple)) or len(row) != 3:
+                raise ValueError(
+                    f"{ctx}sample {k} (ply {plies[k]}) has invalid 'net_wdl': {row!r}")
+            x.append(row)
+        try:
+            y = lambda_targets(x, stm, last_wdl, lam=lam)
+        except ValueError as e:
+            raise ValueError(f"{ctx}{e}") from e
+        if truncated:
+            mask[-1] = 0.0
+    return y.astype(np.float32), mask
 
 
 def piece_fate(initial_sfen, moves, sample_plies, sample_stms, horizon):
@@ -118,7 +303,8 @@ class Buffer:
                  sample_fraction=1.0, cap_score_max=0.0,
                  cap_score_scale=MT.DEFAULT_SCALE, material_horizon=0,
                  material_scale=MT.DEFAULT_CHANGE_SCALE, short_term=False,
-                 fate_horizon=0, opponent=False, surprise=False):
+                 fate_horizon=0, opponent=False, surprise=False,
+                 td_lambda=None, td_source="search"):
         """sample_fraction < 1 keeps that share of each game's positions,
         chosen by a hash of (file, ply) so the choice is stable across
         reloads. A game's ~1,000 positions share one result; training on all
@@ -142,11 +328,23 @@ class Buffer:
         (piece_fate; packed bits in fate_occ / fate_cap). opponent gives the
         opponent-reply targets (opponent_reply; -1 = none). surprise reads
         each game's "<name>.surprise.npy" sidecar (one KL per sample, from
-        az/surprise.py; nan if missing)."""
+        az/surprise.py; nan if missing).
+
+        td_lambda in [0, 1] computes frozen TD(lambda) targets per game BEFORE
+        skipping opening plies, filtering samples, trimming replay, or shuffling
+        (td_source = "search" or "network"). Rows with explicit "wdl" labels
+        (puzzles) keep those labels and never receive TD targets."""
         if max_positions <= 0:
             raise ValueError("max_positions must be positive")
+        if skip_plies < 0:
+            raise ValueError("skip_plies must be nonnegative")
         if not 0 < sample_fraction <= 1:
             raise ValueError("sample_fraction must be in (0, 1]")
+        if td_lambda is not None:
+            if not np.isfinite(td_lambda) or not (0.0 <= td_lambda <= 1.0):
+                raise ValueError(f"td_lambda must be finite and in [0, 1], got {td_lambda!r}")
+            if td_source not in ("search", "network"):
+                raise ValueError(f"td_source must be 'search' or 'network', got {td_source!r}")
         threshold = int(sample_fraction * 2**32)
         self.packed = []      # (M.PACKED_BYTES,) uint8
         self.progress = []    # float16
@@ -160,13 +358,19 @@ class Buffer:
         self.mat_t = []       # short-horizon material target (stm view), else nan
         self.st_t = []        # short-term value targets (stm view, [-1, 1]), else nan
         nan_st = np.full(len(SHORT_TERM_HORIZONS), np.nan, dtype=np.float32)
+        nan_td = np.full(3, np.nan, dtype=np.float32)
         self.fate_occ = []    # packed (29,) uint8: occupied squares (canonical)
         self.fate_cap = []    # packed: of those, captured within fate_horizon plies
         self.opp = []         # opponent-reply policy index, -1 = none
         self.surprise = []    # KL(search policy || network prior), nan = unknown
+        self.truncated = []   # bool: True for non-puzzle rows from truncated games
+        self.td_wdl = []      # (3,) float32 frozen TD(lambda) target when td_lambda is set
+        self.td_mask = []     # float32 value-loss mask for td-lambda (0 at T-1 of truncated net)
         no_fate = np.zeros((M.BOARD + 7) // 8, dtype=np.uint8)
         armies = {}
         self.cap_score_max = cap_score_max
+        self._td_lambda = td_lambda
+        self._td_source = td_source
         files = []
         for d in games_dirs:
             files.extend(sorted(Path(d).rglob("game_*.json")))
@@ -179,6 +383,9 @@ class Buffer:
                 rec = json.loads(f.read_text())
             except (json.JSONDecodeError, OSError):
                 continue  # a game being written right now
+            if is_record_corrupt_or_interrupted(rec):
+                continue
+            rec_truncated = is_record_truncated(rec)
             t_sente = float("nan")
             if cap_score_max > 0 and rec.get("reason") == "plycap" and rec.get("final"):
                 t_sente = MT.cap_score(rec["initial"], rec["final"],
@@ -195,6 +402,14 @@ class Buffer:
                 if not np.isnan(t_sente):
                     z_sente = 0.5 + 0.5 * t_sente
                 st_rows = short_term_targets(rec["samples"], len(rec.get("moves", [])), z_sente)
+            td_rows = td_mask_rows = None
+            if td_lambda is not None:
+                samples = rec["samples"]
+                all_explicit = bool(samples) and all("wdl" in x for x in samples)
+                if not all_explicit:
+                    if samples or len(rec.get("moves", [])) > 0:
+                        td_rows, td_mask_rows = td_lambda_targets(
+                            rec, lam=td_lambda, source=td_source, path=f)
             fate_rows = None
             if fate_horizon > 0 and rec["samples"] and "moves" in rec and "initial" in rec:
                 fate_rows = piece_fate(rec["initial"], rec["moves"],
@@ -229,7 +444,18 @@ class Buffer:
                 self.rootq.append(smp["rootq"])
                 self.a0gb.append(smp["a0gb"])
                 self.cap_t.append(t_sente if smp.get("stm", 0) == 0 else -t_sente)
-                self.wdl.append(smp.get("wdl", [float("nan")] * 3))
+                has_explicit = "wdl" in smp
+                self.wdl.append(smp["wdl"] if has_explicit else [float("nan")] * 3)
+                self.truncated.append(False if has_explicit else rec_truncated)
+                if has_explicit:
+                    self.td_wdl.append(np.asarray(smp["wdl"], dtype=np.float32))
+                    self.td_mask.append(1.0)
+                elif td_rows is not None:
+                    self.td_wdl.append(td_rows[k])
+                    self.td_mask.append(float(td_mask_rows[k]))
+                else:
+                    self.td_wdl.append(nan_td)
+                    self.td_mask.append(1.0)
                 self.mat_t.append(
                     MT.change_target(balance, smp["ply"], smp.get("stm", 0), armies[init],
                                      material_horizon, material_scale)
@@ -246,7 +472,8 @@ class Buffer:
                 break
         for lst in (self.packed, self.progress, self.pol_idx, self.pol_p,
                     self.z, self.rootq, self.a0gb, self.cap_t, self.wdl, self.mat_t,
-                    self.st_t, self.fate_occ, self.fate_cap, self.opp, self.surprise):
+                    self.st_t, self.fate_occ, self.fate_cap, self.opp, self.surprise,
+                    self.truncated, self.td_wdl, self.td_mask):
             lst.reverse()
         self.progress = np.asarray(self.progress, dtype=np.float16)
         self.z = np.asarray(self.z, dtype=np.float32)
@@ -261,6 +488,9 @@ class Buffer:
         self.fate_cap = np.asarray(self.fate_cap, dtype=np.uint8).reshape(-1, nb)
         self.opp = np.asarray(self.opp, dtype=np.int64)
         self.surprise = np.asarray(self.surprise, dtype=np.float32)
+        self.truncated = np.asarray(self.truncated, dtype=bool)
+        self.td_wdl = np.asarray(self.td_wdl, dtype=np.float32).reshape(-1, 3)
+        self.td_mask = np.asarray(self.td_mask, dtype=np.float32)
 
     def fate(self, idx):
         """-> (occupied, captured) bool arrays (len(idx), 225)."""
@@ -281,7 +511,26 @@ class Buffer:
           td     its short-term value target over td_horizon plies (the root
                  values averaged ahead, the final result beyond the game's
                  end; needs short_term=True), as [(1 + t) / 2, 0, (1 - t) / 2].
-        Rows without the search target keep the z target."""
+        Rows without the search target keep the z target.
+
+        "td-lambda" returns the frozen per-game TD(lambda) targets computed
+        when loading the buffer (requires td_lambda=... on Buffer). Rows with
+        explicit "wdl" labels (puzzles) keep those labels.
+        "outcome" uses exact rules outcomes like "z"; use value_mask("outcome")
+        to mask truncated games from the value loss."""
+        if mode == "td-lambda":
+            if self.cap_score_max > 0:
+                raise ValueError("--value-target td-lambda cannot be combined with --cap-score-max > 0")
+            if self._td_lambda is None:
+                raise ValueError("--value-target td-lambda requires Buffer(..., td_lambda=...)")
+            out = self.td_wdl.copy()
+            explicit = ~np.isnan(self.wdl[:, 0])
+            out[explicit] = self.wdl[explicit]
+            return out.astype(np.float32)
+        if mode == "outcome":
+            if self.cap_score_max > 0:
+                raise ValueError("--value-target outcome cannot be combined with --cap-score-max > 0")
+            mode = "z"
         if self.cap_score_max > 0 and mode in ("blend", "td"):
             base = self.value_targets("z", lam)
             if mode == "blend":
@@ -306,8 +555,10 @@ class Buffer:
             v = q
         elif mode == "a0gb":
             v = a
-        else:  # blend
+        elif mode == "blend":
             v = (1.0 - lam) * z + lam * q
+        else:
+            raise ValueError(f"unknown value target mode: {mode!r}")
         # scalar v (win prob, stm view) -> [win, draw, loss] target
         out = np.zeros((len(v), 3), dtype=np.float32)
         out[:, 0] = v
@@ -327,7 +578,31 @@ class Buffer:
                                np.full(d.sum(), 1.0 - lam),
                                (1.0 - lam) * 0.0 + lam * (1.0 - q[d])],
                               axis=1).astype(np.float32)
+            explicit = ~np.isnan(self.wdl[:, 0])
+            out[explicit] = self.wdl[explicit]
         return out
+
+    def value_mask(self, mode, mask_truncated=False):
+        """-> (N,) float32 per-row value-loss mask (1.0 = train value, 0.0 = mask).
+
+        - td-lambda: 1.0 everywhere except t = T-1 of truncated games under
+          td_source == "network".
+        - outcome (or z/other with mask_truncated=True): 0.0 on all rows of
+          truncated games; 1.0 on rules outcomes (wins, losses, rules draws).
+        - Explicit WDL rows (puzzles) are always unmasked (1.0)."""
+        n = len(self)
+        if n == 0:
+            return np.zeros(0, dtype=np.float32)
+        explicit = ~np.isnan(self.wdl[:, 0])
+        if mode == "td-lambda":
+            mask = self.td_mask.copy()
+            mask[explicit] = 1.0
+            return mask
+        if mode == "outcome" or mask_truncated:
+            mask = (~self.truncated).astype(np.float32)
+            mask[explicit] = 1.0
+            return mask
+        return np.ones(n, dtype=np.float32)
 
     def batch(self, idx):
         """-> packed planes, progress, sparse policy targets."""

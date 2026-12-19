@@ -172,6 +172,33 @@ def net_config(state):
                 heads=cfg.get("heads", 8))
 
 
+def weights_hash(src):
+    """Deterministic SHA-256 hex digest of model weights only (independent of
+    optimizer state, step counter, config metadata or pickle framing).
+    `src` may be a path (str/Path), a DaiNet, a checkpoint dict, or a state_dict."""
+    import hashlib
+    from pathlib import Path
+    if isinstance(src, (str, Path)):
+        state = torch.load(src, map_location="cpu", weights_only=True)
+        sd = state["model"] if isinstance(state, dict) and "model" in state else state
+    elif isinstance(src, nn.Module):
+        sd = src.state_dict()
+    elif isinstance(src, dict) and "model" in src:
+        sd = src["model"]
+    else:
+        sd = src
+    h = hashlib.sha256()
+    for k in sorted(sd.keys()):
+        t = sd[k].detach().cpu().contiguous()
+        h.update(k.encode("utf-8"))
+        h.update(b"\0")
+        h.update(str(tuple(t.shape)).encode("utf-8"))
+        h.update(str(t.dtype).encode("utf-8"))
+        # Convert bf16/fp16/fp32 tensors via uint8 byte view without numpy bf16 issues.
+        h.update(t.reshape(-1).view(torch.uint8).numpy().tobytes())
+    return h.hexdigest()
+
+
 def unpack_batch(raw, progress):
     """Bit-packed planes -> torch tensor (B, 114, 15, 15).
 

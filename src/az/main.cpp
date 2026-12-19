@@ -167,6 +167,8 @@ int main(int argc, char** argv) {
         else if (tok[i] == "--mate-nodes") cfg.mcts.rootMateNodes = std::stoull(tok[i + 1]);
         else if (tok[i] == "--probe-depth") cfg.mcts.probeDepth = std::stoi(tok[i + 1]);
         else if (tok[i] == "--probe-nodes") cfg.mcts.probeNodes = std::stoull(tok[i + 1]);
+        else if (tok[i] == "--model-id") cfg.modelId = tok[i + 1];
+        else if (tok[i] == "--game-id") cfg.gameId = tok[i + 1];
         else fatal("unknown selfplay option: " + tok[i]);
       }
       if (cfg.tempPlies < -1) fatal("--temp-plies must be -1 (all moves) or nonnegative");
@@ -191,8 +193,18 @@ int main(int argc, char** argv) {
         fatal("unknown --eval: " + evalKind);
       az::Evaluator* evalp = selfplayEval ? static_cast<az::Evaluator*>(selfplayEval.get())
                                           : static_cast<az::Evaluator*>(&randomEval);
+      if (cfg.modelId.empty() && evalKind == "random") cfg.modelId = "random";
+      const std::string baseGameId = cfg.gameId;
       for (int g = 0; g < games; ++g) {
         cfg.seed += 1;
+        if (baseGameId.empty()) {
+          cfg.gameId = "pid_" + std::to_string(static_cast<long>(::getpid())) +
+                       "_g_" + std::to_string(g) + "_s_" + std::to_string(cfg.seed);
+        } else if (games == 1) {
+          cfg.gameId = baseGameId;
+        } else {
+          cfg.gameId = baseGameId + "_" + std::to_string(g);
+        }
         const az::GameRecord rec = az::playGame(startSfen, cfg, *evalp);
         char name[512];
         std::snprintf(name, sizeof(name), "%s/game_%ld_%04d.json", out.c_str(),
@@ -352,17 +364,33 @@ int main(int argc, char** argv) {
       }
       dai::Move best = res.bestMove;
       if (best.from == dai::kNoSquare) best = flip ? dai::flipMove(legal[0]) : legal[0];
-      if (plies < tempPlies && !res.policy.empty()) {
+      if (!res.immediateWin && !res.provenMate && plies < tempPlies && !res.policy.empty()) {
         // Match-play temperature: sample from the visit distribution (in the
         // canonical frame, like bestMove) so games between nets diversify.
-        std::uniform_real_distribution<float> uni(0.f, 1.f);
-        const float pick = uni(rng);
-        float acc = 0.f;
+        // Never override immediate wins, proven mates, or the root royal filter.
+        std::vector<std::pair<int, float>> pool;
+        pool.reserve(res.policy.size());
+        float total = 0.f;
         for (const auto& kv : res.policy) {
-          acc += kv.second;
-          if (pick <= acc + 1e-9f) {
-            best = az::indexToMove(kv.first);
-            break;
+          if (kv.second <= 0.f) continue;
+          const dai::Move cand = az::indexToMove(kv.first);
+          if (royalFilter && !res.royalFilterAllHang && plies + 1 < mc.maxPlyCap &&
+              az::hangsLastRoyal(canon, cand)) {
+            continue;
+          }
+          pool.push_back(kv);
+          total += kv.second;
+        }
+        if (total > 0.f) {
+          std::uniform_real_distribution<float> uni(0.f, 1.f);
+          const float pick = uni(rng) * total;
+          float acc = 0.f;
+          for (const auto& kv : pool) {
+            acc += kv.second;
+            if (pick <= acc + 1e-9f) {
+              best = az::indexToMove(kv.first);
+              break;
+            }
           }
         }
       }

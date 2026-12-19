@@ -103,7 +103,7 @@ class BufferCapScoreTest(unittest.TestCase):
             self.assertTrue(all(r.tolist() == [0, 1, 0]
                                 for r, z in zip(off.value_targets('z', .5), off.z) if z == .5))
             with self.assertRaises(ValueError):
-                buf.value_targets('blend', .5)
+                buf.value_targets('softz', .5)
 
 
 if __name__ == '__main__':

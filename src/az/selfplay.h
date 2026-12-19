@@ -28,6 +28,7 @@ struct Sample {
   std::vector<uint8_t> packedPlanes;  // binary planes (progress separate)
   float progress = 0.f;               // ply / plyCap()
   std::vector<std::pair<int32_t, float>> policy;
+  std::array<float, 3> netWdl{{1.f / 3.f, 1.f / 3.f, 1.f / 3.f}};  // raw pre-search WDL
   float rootQ = 0.5f;
   float a0gb = 0.5f;
   float z = 0.5f;  // game result from stm's perspective (filled at game end)
@@ -41,9 +42,12 @@ struct GameRecord {
   float rootPolicyTemperature = 1.f;
   float fullSearchProb = 1.f;
   int fastSims = 32;
+  int plyCap = 0;
   size_t mateNodes = 0;  // the mate-solver settings (MctsConfig)
   int probeDepth = 0;
   size_t probeNodes = 0;
+  std::string modelId;
+  std::string gameId;
   // Mate-solver activity over the game: moves played from a proven root
   // mate, in-tree probes and the mates they proved, solver nodes.
   int rootMates = 0;
@@ -55,8 +59,9 @@ struct GameRecord {
   // of every position of the game: [0] the initial one, [i] after ply i.
   std::vector<int> material;
   std::vector<Sample> samples;
-  int result = 0;  // 1 = sente wins, -1 = gote wins, 0 = draw
-  std::string reason;  // royals | nomoves | repetition | perpetual | plycap
+  int result = 0;  // 1 = sente wins, -1 = gote wins, 0 = draw (legacy: 0 on truncation)
+  bool truncated = false;  // true when ended by plycap or per-game ply budget
+  std::string reason;  // royals | nomoves | repetition | perpetual | plycap | game_plies
 };
 
 struct SelfplayConfig {
@@ -77,6 +82,8 @@ struct SelfplayConfig {
   float fullSearchProb = 1.f;
   int fastSims = 32;
   uint64_t seed = 1;
+  std::string modelId;
+  std::string gameId;
   MctsConfig mcts;
 };
 

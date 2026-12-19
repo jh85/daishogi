@@ -51,6 +51,14 @@ std::string reasonOf(const dai::Status& st) {
   return token.substr(token.rfind(' ') + 1);
 }
 
+std::array<float, 3> softmaxWdl(const float wdl[3]) {
+  const float mx = std::max(wdl[0], std::max(wdl[1], wdl[2]));
+  const float e0 = std::exp(wdl[0] - mx), e1 = std::exp(wdl[1] - mx),
+              e2 = std::exp(wdl[2] - mx);
+  const float s = e0 + e1 + e2;
+  return {{e0 / s, e1 / s, e2 / s}};
+}
+
 }  // namespace
 
 void RandomEval::evaluate(int n, const float*, float* policyOut, float* wdlOut) {
@@ -64,6 +72,7 @@ void RandomEval::evaluate(int n, const float*, float* policyOut, float* wdlOut) 
 
 dai::Move selectSelfplayMove(const SearchResult& search, int samplingPlies, int ply,
                              std::mt19937_64& rng, float temperature) {
+  if (search.immediateWin || search.provenMate) return search.bestMove;
   if (samplingPlies >= 0 && ply >= samplingPlies) return search.bestMove;
   std::uniform_real_distribution<float> uni(0.f, 1.f);
   const float pick = uni(rng);
@@ -120,9 +129,12 @@ GameRecord playGame(const std::string& initialSfen, const SelfplayConfig& cfg,
   rec.rootPolicyTemperature = cfg.mcts.rootPolicyTemperature;
   rec.fullSearchProb = cfg.fullSearchProb;
   rec.fastSims = cfg.fastSims;
+  rec.plyCap = cfg.mcts.maxPlyCap;
   rec.mateNodes = cfg.mcts.rootMateNodes;
   rec.probeDepth = cfg.mcts.probeDepth;
   rec.probeNodes = cfg.mcts.probeNodes;
+  rec.modelId = cfg.modelId;
+  rec.gameId = cfg.gameId;
 
   dai::Game game(start);
   std::vector<uint64_t> hashes;  // gameKey() of the positions BEFORE now
@@ -145,11 +157,13 @@ GameRecord playGame(const std::string& initialSfen, const SelfplayConfig& cfg,
       rec.result = st.outcome == dai::Outcome::SenteWins  ? 1
                    : st.outcome == dai::Outcome::GoteWins ? -1
                                                           : 0;
+      rec.truncated = false;
       break;
     }
     if (plies >= cfg.mcts.maxPlyCap) {
       rec.reason = "plycap";
       rec.result = 0;
+      rec.truncated = true;
       break;
     }
 
@@ -181,6 +195,15 @@ GameRecord playGame(const std::string& initialSfen, const SelfplayConfig& cfg,
       smp.packedPlanes.resize(kPackedBytes);
       smp.progress = packPlanes(planes.data(), smp.packedPlanes.data());
       smp.policy = res.policy;
+      if (res.immediateWin || res.provenMate) {
+        std::vector<float> dummyPolicy(kPolicySize);
+        float rawWdl[3] = {0.f, 0.f, 0.f};
+        std::vector<std::vector<int>> idx{{res.policy[0].first}};
+        eval.evaluateLegal(1, planes.data(), idx, dummyPolicy.data(), rawWdl);
+        smp.netWdl = softmaxWdl(rawWdl);
+      } else {
+        smp.netWdl = res.rootWdl;
+      }
       smp.rootQ = res.rootQ;
       smp.a0gb = res.a0gb;
       rec.samples.push_back(std::move(smp));
@@ -217,16 +240,23 @@ void writeGameRecord(const GameRecord& rec, const std::string& path) {
     << ",\"scale\":" << rec.materialScale << "},\"capture_prior\":" << rec.capturePrior
     << ",\"root_policy_temperature\":" << rec.rootPolicyTemperature
     << ",\"full_search_prob\":" << rec.fullSearchProb << ",\"fast_sims\":" << rec.fastSims
+    << ",\"ply_cap\":" << rec.plyCap
     << ",\"mate_nodes\":" << rec.mateNodes << ",\"probe_depth\":" << rec.probeDepth
     << ",\"probe_nodes\":" << rec.probeNodes << ",\"counter_strike\":\""
     << dai::counterStrikeName(dai::counterStrike()) << "\",\"promotion\":\""
     << dai::promotionRuleName(dai::promotionRule()) << "\"},\n";
+  if (!rec.modelId.empty()) f << " \"model_id\": \"" << jsonEscape(rec.modelId) << "\",\n";
+  if (!rec.gameId.empty()) f << " \"game_id\": \"" << jsonEscape(rec.gameId) << "\",\n";
   f << " \"mate_stats\": {\"root_mates\":" << rec.rootMates << ",\"probes\":" << rec.probes
     << ",\"probe_mates\":" << rec.probeMates << ",\"solver_nodes\":" << rec.solverNodes
     << "},\n";
   f << " \"initial\": \"" << jsonEscape(rec.initialSfen) << "\",\n";
   f << " \"final\": \"" << jsonEscape(rec.finalSfen) << "\",\n";
-  f << " \"result\": " << rec.result << ", \"reason\": \"" << jsonEscape(rec.reason)
+  f << " \"result\": " << rec.result << ", \"truncated\": " << (rec.truncated ? "true" : "false")
+    << ", \"outcome\": ";
+  if (rec.truncated) f << "null";
+  else f << rec.result;
+  f << ", \"reason\": \"" << jsonEscape(rec.reason)
     << "\",\n \"moves\": [";
   for (size_t i = 0; i < rec.moves.size(); ++i)
     f << (i ? ", " : "") << "\"" << rec.moves[i] << "\"";
@@ -239,7 +269,8 @@ void writeGameRecord(const GameRecord& rec, const std::string& path) {
     for (size_t j = 0; j < s.policy.size(); ++j)
       f << (j ? ", " : "") << "[" << s.policy[j].first << ", " << s.policy[j].second
         << "]";
-    f << "], \"rootq\": " << s.rootQ << ", \"a0gb\": " << s.a0gb << ", \"z\": " << s.z
+    f << "], \"net_wdl\": [" << s.netWdl[0] << ", " << s.netWdl[1] << ", " << s.netWdl[2]
+      << "], \"rootq\": " << s.rootQ << ", \"a0gb\": " << s.a0gb << ", \"z\": " << s.z
       << ", \"progress\": " << s.progress << ", \"planes\": \""
       << base64(s.packedPlanes) << "\"}" << (i + 1 < rec.samples.size() ? ",\n" : "\n");
   }

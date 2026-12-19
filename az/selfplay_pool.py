@@ -27,7 +27,8 @@ def run_dynamic(binary, ports, workers, games, seed, iteration, output, options)
             try:w,g,game_seed=jobs.get_nowait()
             except queue.Empty:break
             directory=Path(output)/f'worker_{w:04d}'/f'game_{g:04d}'
-            command=(f'selfplay --games 1 --seed {game_seed} --out {directory} '
+            gid=f'it{iteration:06d}_w{w:04d}_g{g:04d}'
+            command=(f'selfplay --games 1 --seed {game_seed} --game-id {gid} --out {directory} '
                      f'--eval pipe --port {ports[slot%len(ports)]} {options}\nquit\n')
             try:
                 with subprocess.Popen(engine,stdin=subprocess.PIPE,stdout=subprocess.PIPE,

@@ -67,12 +67,45 @@ def wheels_options(a, blend, prior):
     return out
 
 
+def _checkpoint_weight_hash(py, path):
+    """SHA-256 hex digest of checkpoint model weights via `py`."""
+    code = (
+        "import sys; sys.path.insert(0, sys.argv[1]); import model as M; "
+        "print(M.weights_hash(sys.argv[2]))"
+    )
+    out = subprocess.check_output(
+        [py, "-c", code, str(ROOT / "az"), str(path)], text=True
+    ).strip()
+    return out
+
+
+def _copy_fresh_init(py, src, dst_current, dst_anchor):
+    """Copy weights-only checkpoint (step=0, no optimizer state) to current.pt
+    and anchor.pt, returning the deterministic weight hash."""
+    code = (
+        "import sys, torch; sys.path.insert(0, sys.argv[1]); import model as M; "
+        "st = torch.load(sys.argv[2], map_location='cpu', weights_only=True); "
+        "sd = st['model'] if isinstance(st, dict) and 'model' in st else st; "
+        "cfg = M.net_config(st); "
+        "clean = {'model': sd, 'step': 0, 'config': cfg}; "
+        "torch.save(clean, sys.argv[3]); "
+        "torch.save(clean, sys.argv[4]); "
+        "print(M.weights_hash(sd))"
+    )
+    return subprocess.check_output(
+        [py, "-c", code, str(ROOT / "az"), str(src), str(dst_current), str(dst_anchor)],
+        text=True,
+    ).strip()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--run-dir", default="az/data/run1")
     ap.add_argument("--az", default=str(AZ), help="self-play/search engine binary")
     ap.add_argument("--init-from", default="",
                     help="seed a new run from this checkpoint with a fresh replay directory")
+    ap.add_argument("--fresh-init", action="store_true",
+                    help="with --init-from, strip optimizer state and reset step to 0")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--eval-servers", type=int, default=1,
                     help="eval server processes sharing the GPU; workers "
@@ -90,8 +123,18 @@ def main():
     ap.add_argument("--strength-pairs", type=int, default=20)
     ap.add_argument("--strength-sims", type=int, default=256)
     ap.add_argument("--strength-workers", type=int, default=4)
-    ap.add_argument("--value-target", default="blend")
+    ap.add_argument("--value-target",
+                    choices=["z", "softz", "a0gb", "blend", "td", "outcome", "td-lambda"],
+                    default="blend")
     ap.add_argument("--lam", type=float, default=0.5)
+    ap.add_argument("--td-lambda", type=float, default=0.9,
+                    help="passthrough to train.py for --value-target td-lambda")
+    ap.add_argument("--td-source", choices=["search", "network"], default="search",
+                    help="passthrough to train.py for --value-target td-lambda")
+    ap.add_argument("--mask-truncated", action="store_true",
+                    help="passthrough to train.py: mask value loss on truncated games")
+    ap.add_argument("--skip-plies", type=int, default=4,
+                    help="passthrough to train.py: skip samples with ply < skip-plies")
     ap.add_argument("--lr-decay-steps", type=int, default=0,
                     help="passthrough to train.py: cosine horizon in total "
                          "steps (0 = constant 1e-4 after warmup)")
@@ -195,6 +238,12 @@ def main():
         ap.error("--temp-plies must be -1 or nonnegative")
     if not math.isfinite(a.muon_lr_scale) or a.muon_lr_scale <= 0 or a.muon_warmup_steps < 0:
         ap.error("invalid Muon scale/warmup")
+    if not math.isfinite(a.td_lambda) or not (0.0 <= a.td_lambda <= 1.0):
+        ap.error("--td-lambda must be finite and in [0, 1]")
+    if a.skip_plies < 0:
+        ap.error("--skip-plies must be nonnegative")
+    if a.value_target == "td-lambda" and a.full_prob < 1.0:
+        ap.error("--value-target td-lambda requires --full-prob 1.0 so every ply has a sample")
     a.az = str(Path(a.az).resolve())
     engine = ([a.az] + (["--promotion", a.promotion] if a.promotion else [])
               + (["--ply-cap", str(a.ply_cap)] if a.ply_cap != 1500 else []))
@@ -207,11 +256,16 @@ def main():
     current = ckpt_dir / "current.pt"
     if current.exists() and not a.resume:
         ap.error("run already has current.pt; use --resume or a new --run-dir")
+    init_weight_hash = ""
     if a.init_from:
         if current.exists():
             ap.error("--init-from requires a new run without current.pt")
-        shutil.copyfile(a.init_from, current)
-        shutil.copyfile(a.init_from, ckpt_dir / "anchor.pt")
+        if a.fresh_init:
+            init_weight_hash = _copy_fresh_init(a.python, a.init_from, current, ckpt_dir / "anchor.pt")
+        else:
+            shutil.copyfile(a.init_from, current)
+            shutil.copyfile(a.init_from, ckpt_dir / "anchor.pt")
+            init_weight_hash = _checkpoint_weight_hash(a.python, current)
     (run / "loop_config.json").write_text(json.dumps(vars(a), indent=2) + "\n")
 
     log = open(run / "loop.log", "a")
@@ -220,6 +274,10 @@ def main():
         print(msg, flush=True)
         log.write(msg + "\n")
         log.flush()
+
+    if init_weight_hash:
+        say(f"[loop] initialized current.pt and anchor.pt from {a.init_from} "
+            f"(weights_sha256={init_weight_hash})")
 
     def start_server(port):
         extra = ["--max-batch", str(a.eval_max_batch), "--batch-wait-ms", str(a.eval_batch_wait_ms)]
@@ -270,6 +328,8 @@ def main():
                 say("[loop] stopped at completed iteration boundary")
                 break
             t0 = time.time()
+            model_id = (f"iter_{it:04d}_{_checkpoint_weight_hash(a.python, current)[:12]}"
+                        if current.exists() else f"iter_{it:04d}_untrained")
             blend, prior = wheels_at(a, it)
             wheels = wheels_options(a, blend, prior)  # appended to every self-play command
             if a.material_blend > 0 or a.capture_prior > 0:
@@ -277,7 +337,8 @@ def main():
             if a.dynamic_games:
                 options=(f"--temp-plies {a.temp_plies} --sims {a.sims} --batch {a.batch} "
                          f"--root-policy-temp {a.root_policy_temp}"
-                         f" --full-prob {a.full_prob} --fast-sims {a.fast_sims}{mate}{wheels}")
+                         f" --full-prob {a.full_prob} --fast-sims {a.fast_sims}"
+                         f" --model-id {model_id}{mate}{wheels}")
                 total_plies,total_games=run_dynamic(engine,[s[0] for s in servers],a.workers,a.games,
                     a.seed,it,games_dir/f"iter_{it:06d}",options)
             else:
@@ -290,10 +351,12 @@ def main():
                     p = subprocess.Popen(engine, stdin=subprocess.PIPE,
                                          stdout=subprocess.PIPE, text=True)
                     seed = a.seed + it * 100003 + w * 101
+                    gid = f"it{it:06d}_w{w:04d}"
                     p.stdin.write(
                         f"selfplay --games {a.games} --sims {a.sims} "
                         f"--temp-plies {a.temp_plies} --root-policy-temp {a.root_policy_temp} --batch {a.batch} --seed {seed} --out {worker_dir} "
-                        f"--full-prob {a.full_prob} --fast-sims {a.fast_sims}{mate}{wheels} "
+                        f"--full-prob {a.full_prob} --fast-sims {a.fast_sims} "
+                        f"--model-id {model_id} --game-id {gid}{mate}{wheels} "
                         f"--eval pipe --port {port}\n")
                     p.stdin.flush()
                     procs.append(p)
@@ -322,6 +385,9 @@ def main():
                    str(a.train_batch), "--seed", str(a.seed + it * 100003),
                    "--max-positions", str(a.max_positions),
                    "--value-target", a.value_target, "--lam", str(a.lam),
+                   "--td-lambda", str(a.td_lambda), "--td-source", a.td_source,
+                   "--skip-plies", str(a.skip_plies),
+                   *(["--mask-truncated"] if a.mask_truncated else []),
                    "--optimizer", a.optimizer, "--muon-lr-scale", str(a.muon_lr_scale),
                    "--muon-warmup-steps", str(a.muon_warmup_steps),
                    "--d-model", str(a.d_model), "--blocks", str(a.blocks),
