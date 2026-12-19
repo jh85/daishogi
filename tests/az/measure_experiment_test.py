@@ -13,6 +13,49 @@ sys.path.insert(0, str(ROOT / "az"))
 import measure_experiment as ME  # noqa: E402
 
 
+class SelfplayDiagnosticsUnitTest(unittest.TestCase):
+    def test_first_ply_le3_median_and_start_stm_win_split(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rdir = Path(tmp) / "run"
+            gdir = rdir / "games" / "iter_000000"
+            gdir.mkdir(parents=True)
+            # 4 games from backward / safe / d=2:
+            #   g0: 1 ply, stm=0 wins (res=1)   -> ply1, le3, stm_win
+            #   g1: 2 plies, stm=0 loses (res=-1) -> le3, opp_win
+            #   g2: 3 plies, stm=1 wins (res=-1)  -> le3, stm_win
+            #   g3: 20 plies, truncated           -> not decisive
+            games = [
+                ("game_0.json", 1, 0, 1, False, "royals"),
+                ("game_1.json", 2, 0, -1, False, "royals"),
+                ("game_2.json", 3, 1, -1, False, "royals"),
+                ("game_3.json", 20, 1, 0, True, "game_plies"),
+            ]
+            for name, n_m, stm0, res, trunc, reason in games:
+                rec = {
+                    "initial": "15/15/15/15/15/15/15/15/15/15/15/15/15/15/15 " + ("b" if stm0 == 0 else "w") + " - 1",
+                    "moves": ["1k1j"] * n_m,
+                    "result": res,
+                    "truncated": trunc,
+                    "reason": reason,
+                    "start_ply": 100,
+                    "start": {"mode": "backward", "source": "safe", "distance": 2},
+                    "samples": [{"ply": 100, "stm": stm0}],
+                }
+                (gdir / name).write_text(json.dumps(rec))
+            sp = ME.analyze_run_selfplay(rdir)
+            self.assertEqual(len(sp["by_source_distance"]), 1)
+            row = sp["by_source_distance"][0]
+            self.assertEqual(row["games"], 4)
+            self.assertEqual(row["decisive"], 3)
+            self.assertAlmostEqual(row["decided_ply1_rate"], 0.25)
+            self.assertAlmostEqual(row["decided_le3_rate"], 0.75)
+            self.assertAlmostEqual(row["mean_plies_after_start"], 6.5)
+            self.assertAlmostEqual(row["median_plies_after_start"], 2.5)
+            self.assertEqual(row["start_stm_wins"], 2)
+            self.assertEqual(row["start_opp_wins"], 1)
+            self.assertAlmostEqual(row["start_stm_win_share"], 2 / 3, places=5)
+
+
 class MeasureExperimentTest(unittest.TestCase):
     def test_end_to_end_measure_and_summarize(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -383,9 +383,24 @@ def _distance_bucket(d: Optional[int]) -> str:
     return f">{256}"
 
 
+def _start_stm_of_record(rec: dict) -> int:
+    """Side to move (0=sente, 1=gote) at the start position of a game record."""
+    samples = rec.get("samples")
+    if samples and "stm" in samples[0]:
+        return int(samples[0]["stm"])
+    init = rec.get("initial")
+    if isinstance(init, str):
+        parts = init.split()
+        if len(parts) >= 2 and parts[1] in ("b", "w"):
+            return 0 if parts[1] == "b" else 1
+    return int(rec.get("start_ply", 0)) % 2
+
+
 def analyze_run_selfplay(run_dir: Path) -> dict:
     """Compute per-iteration and aggregate self-play statistics broken down by
-    start mode, source, and start distance."""
+    start mode, source, and start distance, including first-ply decisive share,
+    within-3-plies decisive share, median & mean plies after start, and wins
+    split by whether the side to move at the start won."""
     games_root = run_dir / "games"
     frontier_by_iter: Dict[int, Optional[int]] = {}
     hist_path = run_dir / "start_history.jsonl"
@@ -401,15 +416,21 @@ def analyze_run_selfplay(run_dir: Path) -> dict:
     by_src_dist: Dict[Tuple[str, str, Optional[int]], dict] = {}
     by_src_bucket: Dict[Tuple[str, str, str], dict] = {}
 
-    tot = {
-        "games": 0, "decisive": 0, "sente_wins": 0, "gote_wins": 0,
-        "rules_draws": 0, "truncated": 0, "trunc_plycap": 0, "trunc_game_plies": 0,
-        "plies_after_start": [], "reasons": Counter(),
-    }
+    def empty_bucket() -> dict:
+        return {
+            "games": 0, "decisive": 0, "sente_wins": 0, "gote_wins": 0,
+            "start_stm_wins": 0, "start_opp_wins": 0,
+            "decided_ply1": 0, "decided_le3": 0,
+            "rules_draws": 0, "truncated": 0, "trunc_plycap": 0, "trunc_game_plies": 0,
+            "plies": [],
+        }
+
+    tot = empty_bucket()
+    tot["reasons"] = Counter()
 
     def bump(bucket: dict, rec: dict, trunc: bool, plies_played: int) -> None:
         bucket["games"] += 1
-        bucket["plies_sum"] += plies_played
+        bucket["plies"].append(plies_played)
         if trunc:
             bucket["truncated"] += 1
             if rec.get("reason") == "plycap":
@@ -418,27 +439,29 @@ def analyze_run_selfplay(run_dir: Path) -> dict:
                 bucket["trunc_game_plies"] += 1
         else:
             res = rec.get("result", 0)
-            if res == 1:
+            if res in (1, -1):
                 bucket["decisive"] += 1
-                bucket["sente_wins"] += 1
-            elif res == -1:
-                bucket["decisive"] += 1
-                bucket["gote_wins"] += 1
+                if res == 1:
+                    bucket["sente_wins"] += 1
+                else:
+                    bucket["gote_wins"] += 1
+                if plies_played == 1:
+                    bucket["decided_ply1"] += 1
+                if plies_played <= 3:
+                    bucket["decided_le3"] += 1
+                start_stm = _start_stm_of_record(rec)
+                stm_won = (start_stm == 0 and res == 1) or (start_stm == 1 and res == -1)
+                if stm_won:
+                    bucket["start_stm_wins"] += 1
+                else:
+                    bucket["start_opp_wins"] += 1
             else:
                 bucket["rules_draws"] += 1
-
-    def empty_bucket() -> dict:
-        return {
-            "games": 0, "decisive": 0, "sente_wins": 0, "gote_wins": 0,
-            "rules_draws": 0, "truncated": 0, "trunc_plycap": 0, "trunc_game_plies": 0,
-            "plies_sum": 0,
-        }
 
     iter_dirs = sorted(games_root.glob("iter_*")) if games_root.exists() else []
     for idir in iter_dirs:
         it = int(idir.name.split("_")[1])
         it_bucket = empty_bucket()
-        it_plies = []
         for gf in sorted(idir.rglob("game_*.json")):
             try:
                 rec = json.loads(gf.read_text())
@@ -456,27 +479,8 @@ def analyze_run_selfplay(run_dir: Path) -> dict:
                 sdist = int(sdist)
 
             bump(it_bucket, rec, trunc, plies_played)
-            it_plies.append(plies_played)
-
-            tot["games"] += 1
-            tot["plies_after_start"].append(plies_played)
+            bump(tot, rec, trunc, plies_played)
             tot["reasons"][rec.get("reason", "unknown")] += 1
-            if trunc:
-                tot["truncated"] += 1
-                if rec.get("reason") == "plycap":
-                    tot["trunc_plycap"] += 1
-                else:
-                    tot["trunc_game_plies"] += 1
-            else:
-                res = rec.get("result", 0)
-                if res == 1:
-                    tot["decisive"] += 1
-                    tot["sente_wins"] += 1
-                elif res == -1:
-                    tot["decisive"] += 1
-                    tot["gote_wins"] += 1
-                else:
-                    tot["rules_draws"] += 1
 
             k1 = (smode, ssrc, sdist)
             if k1 not in by_src_dist:
@@ -490,18 +494,27 @@ def analyze_run_selfplay(run_dir: Path) -> dict:
 
         if it_bucket["games"] > 0:
             n_g = it_bucket["games"]
+            it_plies = it_bucket["plies"]
+            n_dec = it_bucket["decisive"]
             by_iter.append({
                 "iter": it,
                 "frontier_d": frontier_by_iter.get(it),
                 "games": n_g,
-                "decisive": it_bucket["decisive"],
+                "decisive": n_dec,
                 "sente_wins": it_bucket["sente_wins"],
                 "gote_wins": it_bucket["gote_wins"],
+                "start_stm_wins": it_bucket["start_stm_wins"],
+                "start_opp_wins": it_bucket["start_opp_wins"],
+                "start_stm_win_share": round(it_bucket["start_stm_wins"] / n_dec, 6) if n_dec else None,
+                "decided_ply1": it_bucket["decided_ply1"],
+                "decided_ply1_rate": round(it_bucket["decided_ply1"] / n_g, 6),
+                "decided_le3": it_bucket["decided_le3"],
+                "decided_le3_rate": round(it_bucket["decided_le3"] / n_g, 6),
                 "rules_draws": it_bucket["rules_draws"],
                 "truncated": it_bucket["truncated"],
                 "trunc_plycap": it_bucket["trunc_plycap"],
                 "trunc_game_plies": it_bucket["trunc_game_plies"],
-                "decisive_rate": round(it_bucket["decisive"] / n_g, 6),
+                "decisive_rate": round(n_dec / n_g, 6),
                 "truncation_rate": round(it_bucket["truncated"] / n_g, 6),
                 "rules_draw_rate": round(it_bucket["rules_draws"] / n_g, 6),
                 "mean_plies_after_start": round(float(np.mean(it_plies)), 2),
@@ -517,33 +530,51 @@ def analyze_run_selfplay(run_dir: Path) -> dict:
             if not is_bucket else kv[0],
         ):
             n_g = b["games"]
+            n_dec = b["decisive"]
+            plies = b["plies"]
             rows.append({
                 "start_mode": smode,
                 "source": ssrc,
                 ("distance_bucket" if is_bucket else "distance"): dval,
                 "games": n_g,
-                "decisive": b["decisive"],
+                "decisive": n_dec,
+                "decisive_rate": round(n_dec / max(n_g, 1), 6),
+                "decided_ply1": b["decided_ply1"],
+                "decided_ply1_rate": round(b["decided_ply1"] / max(n_g, 1), 6),
+                "decided_le3": b["decided_le3"],
+                "decided_le3_rate": round(b["decided_le3"] / max(n_g, 1), 6),
+                "start_stm_wins": b["start_stm_wins"],
+                "start_opp_wins": b["start_opp_wins"],
+                "start_stm_win_share": round(b["start_stm_wins"] / n_dec, 6) if n_dec else None,
                 "rules_draws": b["rules_draws"],
                 "truncated": b["truncated"],
-                "decisive_rate": round(b["decisive"] / max(n_g, 1), 6),
                 "truncation_rate": round(b["truncated"] / max(n_g, 1), 6),
-                "mean_plies_after_start": round(b["plies_sum"] / max(n_g, 1), 2),
+                "mean_plies_after_start": round(float(np.mean(plies)), 2) if plies else 0.0,
+                "median_plies_after_start": round(float(np.median(plies)), 2) if plies else 0.0,
             })
         return rows
 
     n_tot = tot["games"]
-    plies_arr = tot["plies_after_start"]
+    n_dec_tot = tot["decisive"]
+    plies_arr = tot["plies"]
     return {
         "totals": {
             "games": n_tot,
-            "decisive": tot["decisive"],
+            "decisive": n_dec_tot,
             "sente_wins": tot["sente_wins"],
             "gote_wins": tot["gote_wins"],
+            "start_stm_wins": tot["start_stm_wins"],
+            "start_opp_wins": tot["start_opp_wins"],
+            "start_stm_win_share": round(tot["start_stm_wins"] / n_dec_tot, 6) if n_dec_tot else None,
+            "decided_ply1": tot["decided_ply1"],
+            "decided_ply1_rate": round(tot["decided_ply1"] / max(n_tot, 1), 6) if n_tot else 0.0,
+            "decided_le3": tot["decided_le3"],
+            "decided_le3_rate": round(tot["decided_le3"] / max(n_tot, 1), 6) if n_tot else 0.0,
             "rules_draws": tot["rules_draws"],
             "truncated": tot["truncated"],
             "trunc_plycap": tot["trunc_plycap"],
             "trunc_game_plies": tot["trunc_game_plies"],
-            "decisive_rate": round(tot["decisive"] / max(n_tot, 1), 6) if n_tot else 0.0,
+            "decisive_rate": round(n_dec_tot / max(n_tot, 1), 6) if n_tot else 0.0,
             "truncation_rate": round(tot["truncated"] / max(n_tot, 1), 6) if n_tot else 0.0,
             "rules_draw_rate": round(tot["rules_draws"] / max(n_tot, 1), 6) if n_tot else 0.0,
             "total_plies": int(sum(plies_arr)),
@@ -554,6 +585,7 @@ def analyze_run_selfplay(run_dir: Path) -> dict:
         "by_iter": by_iter,
         "by_source_distance": format_breakdown(by_src_dist, is_bucket=False),
         "by_source_bucket": format_breakdown(by_src_bucket, is_bucket=True),
+        "_raw_by_source_distance": by_src_dist,
     }
 
 
@@ -818,6 +850,7 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
     per_seed_runs: List[dict] = []
     selfplay_iter_rows: List[dict] = []
     selfplay_sd_rows: List[dict] = []
+    pooled_sd_raw: Dict[Tuple[str, str, Optional[int]], dict] = {}
     safe_probe_rows: List[dict] = []
     uniform_probe_rows: List[dict] = []
     strength_rows: List[dict] = []
@@ -871,6 +904,18 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
             selfplay_iter_rows.append({"run_name": rname, "seed": seed, **row})
         for row in sp["by_source_distance"]:
             selfplay_sd_rows.append({"run_name": rname, "seed": seed, **row})
+        for k, b in sp["_raw_by_source_distance"].items():
+            if k not in pooled_sd_raw:
+                pooled_sd_raw[k] = {
+                    "games": 0, "decisive": 0, "decided_ply1": 0, "decided_le3": 0,
+                    "start_stm_wins": 0, "start_opp_wins": 0, "rules_draws": 0,
+                    "truncated": 0, "plies": [],
+                }
+            dst = pooled_sd_raw[k]
+            for fld in ("games", "decisive", "decided_ply1", "decided_le3",
+                        "start_stm_wins", "start_opp_wins", "rules_draws", "truncated"):
+                dst[fld] += b[fld]
+            dst["plies"].extend(b["plies"])
 
         # Score primary `safe` probe at EVERY saved checkpoint (including iteration 0!).
         if safe_probe is not None and len(safe_probe["labels"]) > 0:
@@ -1124,6 +1169,35 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
     if a.include_uniform_probe and uniform_probe_meta is not None:
         probes_block["uniform_probe"] = uniform_probe_meta
 
+    pooled_sd_rows: List[dict] = []
+    for (smode, ssrc, dval), b in sorted(
+        pooled_sd_raw.items(),
+        key=lambda kv: (kv[0][0], kv[0][1], -1 if kv[0][2] is None else kv[0][2]),
+    ):
+        n_g = b["games"]
+        n_dec = b["decisive"]
+        plies = b["plies"]
+        pooled_sd_rows.append({
+            "start_mode": smode,
+            "source": ssrc,
+            "distance": dval,
+            "games": n_g,
+            "decisive": n_dec,
+            "decisive_rate": round(n_dec / max(n_g, 1), 6),
+            "decided_ply1": b["decided_ply1"],
+            "decided_ply1_rate": round(b["decided_ply1"] / max(n_g, 1), 6),
+            "decided_le3": b["decided_le3"],
+            "decided_le3_rate": round(b["decided_le3"] / max(n_g, 1), 6),
+            "start_stm_wins": b["start_stm_wins"],
+            "start_opp_wins": b["start_opp_wins"],
+            "start_stm_win_share": round(b["start_stm_wins"] / n_dec, 6) if n_dec else None,
+            "rules_draws": b["rules_draws"],
+            "truncated": b["truncated"],
+            "truncation_rate": round(b["truncated"] / max(n_g, 1), 6),
+            "mean_plies_after_start": round(float(np.mean(plies)), 2) if plies else 0.0,
+            "median_plies_after_start": round(float(np.median(plies)), 2) if plies else 0.0,
+        })
+
     summary = {
         "experiment": {
             "exp_dir": str(exp_dir),
@@ -1142,6 +1216,7 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
         "paired_differences": paired_diff_rows,
         "selfplay_by_iter": selfplay_iter_rows,
         "selfplay_by_source_distance": selfplay_sd_rows,
+        "selfplay_pooled_by_source_distance": pooled_sd_rows,
         "safe_probe_results": safe_probe_rows,
         "eval_probe_results": eval_probe_rows,
         "strength_results": strength_rows,
@@ -1169,6 +1244,7 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
     write_csv(out_dir / "runs_per_seed.csv", per_seed_runs)
     write_csv(out_dir / "selfplay_by_iter.csv", selfplay_iter_rows)
     write_csv(out_dir / "selfplay_by_source_distance.csv", selfplay_sd_rows)
+    write_csv(out_dir / "selfplay_pooled_by_source_distance.csv", pooled_sd_rows)
     write_csv(out_dir / "safe_probe.csv", safe_probe_rows, fieldnames=probe_cols)
     write_csv(out_dir / "eval_probe.csv", eval_probe_rows, fieldnames=probe_cols)
     if a.include_uniform_probe:
