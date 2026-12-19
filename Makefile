@@ -23,8 +23,8 @@ $(error PROMOTION must be chu or honshogi)
 endif
 CXXFLAGS += -DDAI_PROMOTION=$(PR_$(PROMOTION))
 
-SRC := src/types.cpp src/position.cpp src/notation.cpp src/movegen.cpp src/game.cpp src/mate.cpp src/material.cpp
-HDR := src/types.h src/position.h src/notation.h src/movegen.h src/game.h src/mate.h src/material.h
+SRC := src/types.cpp src/position.cpp src/notation.cpp src/movegen.cpp src/game.cpp src/mate.cpp src/material.cpp src/proof.cpp
+HDR := src/types.h src/position.h src/notation.h src/movegen.h src/game.h src/mate.h src/material.h src/proof.h
 BIN := daishogi
 UNIT := tests/unit_tests
 REFGEN := tools/refgen/target/release/refgen
@@ -66,13 +66,13 @@ mate-test: $(MATETEST)
 # the pipe and train tests start the eval server (GPU if available).
 # Usage: make az-test AZPY=~/venv/bin/python
 AZPY ?= $(PY)
-AZTESTS := tests/az/search_value_test tests/az/selection_test tests/az/selfplay_game_test
+AZTESTS := tests/az/search_value_test tests/az/selection_test tests/az/selfplay_game_test tests/az/puzzle_proof_test
 AZLIB := $(SRC) src/az/encode.cpp src/az/mcts.cpp src/az/selfplay.cpp
 
 tests/az/%_test: tests/az/%_test.cpp $(AZLIB) $(HDR) $(AZHDR)
 	$(CXX) $(CXXFLAGS) -o $@ $(AZLIB) $<
 
-az-test: $(BIN) $(AZBIN) $(AZTESTS) $(MATETEST)
+az-test: $(BIN) $(AZBIN) $(PUZZLEGEN) $(AZTESTS) $(MATETEST)
 	./$(MATETEST) tests/data/mate_positions.txt
 	for t in $(AZTESTS); do ./$$t || exit 1; done
 	$(AZPY) -m unittest tests/az/buffer_test.py tests/az/legal_policy_test.py \

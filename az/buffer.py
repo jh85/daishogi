@@ -43,6 +43,8 @@ def is_record_corrupt_or_interrupted(rec):
         return True
     if rec.get("interrupted") or rec.get("reason") in INTERRUPTED_REASONS:
         return True
+    if rec.get("reason") == "near_miss":
+        return True
     return False
 
 
@@ -350,6 +352,7 @@ class Buffer:
         self.progress = []    # float16
         self.pol_idx = []     # list of int32 arrays
         self.pol_p = []       # list of float32 arrays
+        self.pol_mask = []    # float32: 1.0 = train policy, 0.0 = masked (e.g. losing / incomplete puzzle)
         self.z = []           # float32
         self.rootq = []
         self.a0gb = []
@@ -427,7 +430,11 @@ class Buffer:
                         kl = None
             for k in range(len(rec["samples"]) - 1, -1, -1):
                 smp = rec["samples"][k]
-                if smp["ply"] < skip_plies:
+                if smp.get("near_miss"):
+                    continue
+                has_explicit = "wdl" in smp
+                is_puzzle_row = has_explicit or rec.get("reason") in ("puzzle", "tsume")
+                if not is_puzzle_row and smp["ply"] < skip_plies:
                     continue
                 if threshold < 2**32 and zlib.crc32(
                         f"{f.name}:{f.parent}:{smp['ply']}".encode()) >= threshold:
@@ -436,17 +443,20 @@ class Buffer:
                     np.frombuffer(base64.b64decode(smp["planes"]),
                                   dtype=np.uint8).copy())
                 self.progress.append(np.float16(smp["progress"]))
-                idx = np.array([i for i, _ in smp["policy"]], dtype=np.int64)
-                p = np.array([p for _, p in smp["policy"]],
+                raw_pol = smp.get("policy") or []
+                idx = np.array([i for i, _ in raw_pol], dtype=np.int64)
+                p = np.array([p for _, p in raw_pol],
                              dtype=np.float32)
-                p = p / max(p.sum(), 1e-9)
+                if len(p) > 0:
+                    p = p / max(float(p.sum()), 1e-9)
+                pmask = float(smp.get("policy_mask", 1.0)) if len(idx) > 0 else 0.0
                 self.pol_idx.append(idx)
                 self.pol_p.append(p)
+                self.pol_mask.append(1.0 if pmask > 0.0 else 0.0)
                 self.z.append(smp["z"])
                 self.rootq.append(smp["rootq"])
                 self.a0gb.append(smp["a0gb"])
                 self.cap_t.append(t_sente if smp.get("stm", 0) == 0 else -t_sente)
-                has_explicit = "wdl" in smp
                 self.wdl.append(smp["wdl"] if has_explicit else [float("nan")] * 3)
                 self.truncated.append(False if has_explicit else rec_truncated)
                 if has_explicit:
@@ -472,11 +482,12 @@ class Buffer:
                     break
             if len(self.packed) >= max_positions:
                 break
-        for lst in (self.packed, self.progress, self.pol_idx, self.pol_p,
+        for lst in (self.packed, self.progress, self.pol_idx, self.pol_p, self.pol_mask,
                     self.z, self.rootq, self.a0gb, self.cap_t, self.wdl, self.mat_t,
                     self.st_t, self.fate_occ, self.fate_cap, self.opp, self.surprise,
                     self.truncated, self.td_wdl, self.td_mask):
             lst.reverse()
+        self.pol_mask = np.asarray(self.pol_mask, dtype=np.float32)
         self.progress = np.asarray(self.progress, dtype=np.float16)
         self.z = np.asarray(self.z, dtype=np.float32)
         self.rootq = np.asarray(self.rootq, dtype=np.float32)
@@ -545,6 +556,8 @@ class Buffer:
                 ok = np.isfinite(t)
             out = base.copy()
             out[ok] = (1.0 - lam) * base[ok] + lam * search[ok]
+            explicit = ~np.isnan(self.wdl[:, 0])
+            out[explicit] = self.wdl[explicit]
             return out.astype(np.float32)
         if mode == "td":
             raise ValueError("--value-target td needs material scoring of capped games")
@@ -580,8 +593,8 @@ class Buffer:
                                np.full(d.sum(), 1.0 - lam),
                                (1.0 - lam) * 0.0 + lam * (1.0 - q[d])],
                               axis=1).astype(np.float32)
-            explicit = ~np.isnan(self.wdl[:, 0])
-            out[explicit] = self.wdl[explicit]
+        explicit = ~np.isnan(self.wdl[:, 0])
+        out[explicit] = self.wdl[explicit]
         return out
 
     def value_mask(self, mode, mask_truncated=False):
