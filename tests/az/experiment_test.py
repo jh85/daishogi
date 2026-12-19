@@ -76,7 +76,7 @@ class ExperimentLauncherTest(unittest.TestCase):
                 "--workers", "2", "--games", "2", "--sims", "4", "--batch", "4",
                 "--train-steps", "2", "--train-batch", "4", "--iterations", "1",
                 "--ply-cap", "24", "--game-plies", "10", "--skip-plies", "0",
-                "--archive-games", "8", "--archive-d-max", "12",
+                "--archive-safe-games", "40", "--archive-attack-games", "8", "--archive-d-max", "12",
                 "--start-d0", "4", "--start-d-max", "8", "--start-ramp-iters", "2",
                 "--solver-mate-nodes", "200", "--solver-probe-depth", "2", "--solver-probe-nodes", "200",
             ]

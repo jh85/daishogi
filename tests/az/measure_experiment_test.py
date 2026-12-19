@@ -25,7 +25,9 @@ class MeasureExperimentTest(unittest.TestCase):
                 "--workers", "2", "--games", "2", "--sims", "4", "--batch", "4",
                 "--train-steps", "2", "--train-batch", "4", "--iterations", "1",
                 "--ply-cap", "24", "--game-plies", "10", "--skip-plies", "0",
-                "--archive-games", "8", "--archive-d-max", "16",
+                "--archive-sources", "safe,attack,uniform",
+                "--archive-safe-games", "60", "--archive-attack-games", "8",
+                "--archive-uniform-games", "6", "--archive-d-max", "16",
                 "--start-d0", "4", "--start-d-max", "8", "--start-ramp-iters", "2",
             ]
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
@@ -45,9 +47,14 @@ class MeasureExperimentTest(unittest.TestCase):
             summary = json.loads((sdir / "summary.json").read_text())
             # Archive generation time reported separately
             self.assertIn("archive_generation_seconds", summary["experiment"])
-            self.assertGreater(summary["probes"]["random_probe"]["positions"], 0)
+            # Primary probe is held-out safe mate games (exact at d <= 3); uniform probe NOT built by default
+            self.assertEqual(summary["probes"]["primary_probe"], "safe_probe")
+            self.assertEqual(summary["probes"]["safe_probe"]["exact_labels_up_to_d"], 3)
+            self.assertGreater(summary["probes"]["safe_probe"]["positions"], 0)
+            self.assertNotIn("uniform_probe", summary["probes"])
+            self.assertFalse((sdir / "uniform_probe.csv").exists())
             # Check iteration 0 (completed_iters=0) AND iteration 1 (completed_iters=1) included
-            iters_seen = sorted(set(x["completed_iters"] for x in summary["random_probe_results"]))
+            iters_seen = sorted(set(x["completed_iters"] for x in summary["safe_probe_results"]))
             self.assertEqual(iters_seen, [0, 1])
             # Both solver OFF and ON strength results recorded
             solvers_seen = sorted(set(x["solver"] for x in summary["strength_results"]))
@@ -56,16 +63,27 @@ class MeasureExperimentTest(unittest.TestCase):
             comps = set(x["comparison"] for x in summary["paired_differences"])
             self.assertIn("A - A-initial", comps)
             self.assertIn("C - A", comps)
-            # All 7 CSVs exist and are valid CSV
+            # All 7 primary CSVs exist and are valid CSV
             for fname in (
                 "runs_per_seed.csv", "selfplay_by_iter.csv",
-                "selfplay_by_source_distance.csv", "random_probe.csv",
+                "selfplay_by_source_distance.csv", "safe_probe.csv",
                 "eval_probe.csv", "strength.csv", "paired_differences.csv",
             ):
                 p = sdir / fname
                 self.assertTrue(p.exists(), fname)
                 with open(p, "r", encoding="utf-8") as f:
                     list(csv.reader(f))
+
+            # Opt-in --include-uniform-probe builds and reports uniform_probe.csv
+            rm2 = subprocess.run(
+                mcmd + ["--include-uniform-probe"],
+                capture_output=True, text=True, timeout=240,
+            )
+            self.assertEqual(rm2.returncode, 0, rm2.stdout[-2000:] + rm2.stderr[-2000:])
+            summary2 = json.loads((sdir / "summary.json").read_text())
+            self.assertIn("uniform_probe", summary2["probes"])
+            self.assertGreater(summary2["probes"]["uniform_probe"]["positions"], 0)
+            self.assertTrue((sdir / "uniform_probe.csv").exists())
 
 
 if __name__ == "__main__":

@@ -219,7 +219,7 @@ def main():
                     help="where self-play games start (initial | backward | visited)")
     ap.add_argument("--start-archive", nargs="*", default=[],
                     help="one or more backward-start archive directories (required for backward mode)")
-    ap.add_argument("--start-source-weights", default="random=1.0,selfplay=1.0",
+    ap.add_argument("--start-source-weights", default="safe=0.6,attack=0.1,selfplay=0.3,uniform=0.0",
                     help="comma-separated source=weight pairs for backward mode")
     ap.add_argument("--no-selfplay-archive", action="store_true",
                     help="disable adding this run's own decisive games to its backward archive")

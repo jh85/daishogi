@@ -219,27 +219,41 @@ def load_probe(npz_path: Path) -> dict:
     }
 
 
-def build_or_load_random_probe(
+def build_or_load_archive_probe(
     exp_dir: Path,
     archive_dir: Path,
     ply_cap: int,
     gen_bin: str,
+    probe_name: str,
+    sources: Sequence[str],
+    require_true_mate: bool = False,
     distances: Sequence[int] = PROBE_DISTANCES,
     max_games: int = 0,
 ) -> Tuple[dict, dict]:
-    """Build (or load cached) fixed distance probe from held-out (val) random games."""
+    """Build (or load cached) fixed distance probe from held-out (val) games of
+    the requested archive `sources`. Primary probe uses held-out `safe` mate
+    games (exact labels at d <= 3); legacy uniform probe is opt-in."""
     manifest = SA.read_archive_manifest(archive_dir)
     probe_dir = exp_dir / "probes"
-    npz_path = probe_dir / "random_probe.npz"
-    meta_path = probe_dir / "random_probe_meta.json"
+    npz_path = probe_dir / f"{probe_name}.npz"
+    meta_path = probe_dir / f"{probe_name}_meta.json"
+    src_list = list(sources)
     if npz_path.exists() and meta_path.exists():
         meta = json.loads(meta_path.read_text())
         if (meta.get("archive_id") == manifest["archive_id"]
                 and meta.get("ply_cap") == int(ply_cap)
-                and meta.get("max_games", 0) == int(max_games)):
+                and meta.get("max_games", 0) == int(max_games)
+                and meta.get("sources") == src_list
+                and meta.get("require_true_mate", False) == bool(require_true_mate)):
             return load_probe(npz_path), meta
 
-    val_games = SA.load_archive_games(archive_dir, split="val")
+    all_val = SA.load_archive_games(archive_dir, split="val")
+    val_games = [
+        g for g in all_val
+        if g.get("source") in src_list
+        and g.get("reason") == "royals"
+        and (not require_true_mate or g.get("true_mate", False))
+    ]
     if max_games > 0:
         val_games = val_games[:max_games]
     probe = _encode_probe_from_games(
@@ -251,15 +265,50 @@ def build_or_load_random_probe(
         counter_strike=manifest.get("counter_strike", ""),
     )
     meta = {
-        "probe_type": "heldout_random",
+        "probe_type": probe_name,
         "archive_dir": str(archive_dir),
         "archive_id": manifest["archive_id"],
+        "sources": src_list,
+        "require_true_mate": bool(require_true_mate),
+        "exact_labels_up_to_d": 3 if require_true_mate else None,
         "ply_cap": int(ply_cap),
         "max_games": int(max_games),
         "source_games": len(val_games),
     }
-    save_probe(probe_dir, "random_probe", probe, meta)
+    save_probe(probe_dir, probe_name, probe, meta)
     return probe, json.loads(meta_path.read_text())
+
+
+def build_or_load_safe_probe(
+    exp_dir: Path,
+    archive_dir: Path,
+    ply_cap: int,
+    gen_bin: str,
+    distances: Sequence[int] = PROBE_DISTANCES,
+    max_games: int = 0,
+) -> Tuple[dict, dict]:
+    """Primary fixed distance probe from held-out `safe` true-mate games."""
+    return build_or_load_archive_probe(
+        exp_dir, archive_dir, ply_cap=ply_cap, gen_bin=gen_bin,
+        probe_name="safe_probe", sources=("safe",), require_true_mate=True,
+        distances=distances, max_games=max_games,
+    )
+
+
+def build_or_load_random_probe(
+    exp_dir: Path,
+    archive_dir: Path,
+    ply_cap: int,
+    gen_bin: str,
+    distances: Sequence[int] = PROBE_DISTANCES,
+    max_games: int = 0,
+) -> Tuple[dict, dict]:
+    """Legacy held-out uniform random-game probe (opt-in via --include-uniform-probe)."""
+    return build_or_load_archive_probe(
+        exp_dir, archive_dir, ply_cap=ply_cap, gen_bin=gen_bin,
+        probe_name="uniform_probe", sources=("uniform", "random"), require_true_mate=False,
+        distances=distances, max_games=max_games,
+    )
 
 
 def score_checkpoint_on_probe(
@@ -743,28 +792,40 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
     promotion = str(first_res.get("promotion", ""))
     archive_dir = Path(exp_man["archive_dir"]) if exp_man.get("archive_dir") else None
 
-    # 1. Build / load fixed held-out random-game distance probe.
-    random_probe = None
-    random_probe_meta = {}
+    # 1. Build / load fixed primary distance probe from held-out `safe` mate games.
+    #    The legacy uniform random-game probe is only built if --include-uniform-probe.
+    safe_probe = None
+    safe_probe_meta = {"probe_type": "safe_probe", "source_games": 0, "positions": 0}
+    uniform_probe = None
+    uniform_probe_meta = None
     if archive_dir and archive_dir.exists():
-        random_probe, random_probe_meta = build_or_load_random_probe(
+        safe_probe, safe_probe_meta = build_or_load_safe_probe(
             exp_dir, archive_dir, ply_cap=ply_cap, gen_bin=a.gen,
             max_games=a.probe_max_games,
         )
-        print(f"[measure] random probe: {random_probe_meta['positions']} positions "
-              f"from {random_probe_meta['source_games']} held-out games", flush=True)
+        print(f"[measure] safe probe (primary): {safe_probe_meta['positions']} positions "
+              f"from {safe_probe_meta['source_games']} held-out safe mate games", flush=True)
+        if a.include_uniform_probe:
+            uniform_probe, uniform_probe_meta = build_or_load_random_probe(
+                exp_dir, archive_dir, ply_cap=ply_cap, gen_bin=a.gen,
+                max_games=a.probe_max_games,
+            )
+            print(f"[measure] uniform probe (opt-in legacy): {uniform_probe_meta['positions']} positions "
+                  f"from {uniform_probe_meta['source_games']} held-out uniform games", flush=True)
 
-    # 2. Collect self-play stats, score random probe at every checkpoint (incl. iter 0),
+    # 2. Collect self-play stats, score probes at every checkpoint (incl. iter 0),
     #    and run strength evaluations (solver OFF primary + solver ON secondary).
     per_seed_runs: List[dict] = []
     selfplay_iter_rows: List[dict] = []
     selfplay_sd_rows: List[dict] = []
-    random_probe_rows: List[dict] = []
+    safe_probe_rows: List[dict] = []
+    uniform_probe_rows: List[dict] = []
     strength_rows: List[dict] = []
 
     # Cache probe & strength results by checkpoint weights_sha256 so shared
     # iteration-0 anchor.pt is evaluated once per seed without redundant compute.
-    random_probe_cache: Dict[str, List[dict]] = {}
+    safe_probe_cache: Dict[str, List[dict]] = {}
+    uniform_probe_cache: Dict[str, List[dict]] = {}
     strength_cache: Dict[Tuple, dict] = {}
     pooled_eval_games: List[dict] = []
     seen_eval_traces = set()
@@ -811,16 +872,35 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
         for row in sp["by_source_distance"]:
             selfplay_sd_rows.append({"run_name": rname, "seed": seed, **row})
 
-        # Score random probe at EVERY saved checkpoint (including iteration 0!).
-        if random_probe is not None and len(random_probe["labels"]) > 0:
+        # Score primary `safe` probe at EVERY saved checkpoint (including iteration 0!).
+        if safe_probe is not None and len(safe_probe["labels"]) > 0:
             for c in ckpts:
                 wh = c["weights_sha256"]
-                if wh not in random_probe_cache:
-                    random_probe_cache[wh] = score_checkpoint_on_probe(
-                        c["path"], random_probe, device=device
+                if wh not in safe_probe_cache:
+                    safe_probe_cache[wh] = score_checkpoint_on_probe(
+                        c["path"], safe_probe, device=device
                     )
-                for prow in random_probe_cache[wh]:
-                    random_probe_rows.append({
+                for prow in safe_probe_cache[wh]:
+                    safe_probe_rows.append({
+                        "run_name": rname,
+                        "seed": seed,
+                        "checkpoint": c["label"],
+                        "completed_iters": c["completed_iters"],
+                        "updates": c["updates"],
+                        "weights_sha256": wh[:16],
+                        **prow,
+                    })
+
+        # Score legacy uniform probe ONLY if explicitly requested via --include-uniform-probe.
+        if uniform_probe is not None and len(uniform_probe["labels"]) > 0:
+            for c in ckpts:
+                wh = c["weights_sha256"]
+                if wh not in uniform_probe_cache:
+                    uniform_probe_cache[wh] = score_checkpoint_on_probe(
+                        c["path"], uniform_probe, device=device
+                    )
+                for prow in uniform_probe_cache[wh]:
+                    uniform_probe_rows.append({
                         "run_name": rname,
                         "seed": seed,
                         "checkpoint": c["label"],
@@ -951,19 +1031,19 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
             "updates": r["updates"],
             "elapsed_seconds": r["elapsed_seconds"],
         }
-    # Attach final checkpoint random-probe AUC/CE (all & short d<=8) and strength score/win_rate
-    rp_by_key = defaultdict(list)
-    for row in random_probe_rows:
-        rp_by_key[(row["run_name"], row["seed"])].append(row)
-    for key, rows in rp_by_key.items():
+    # Attach final checkpoint primary safe-probe AUC/CE (all & short d<=8) and strength score/win_rate
+    sp_by_key = defaultdict(list)
+    for row in safe_probe_rows:
+        sp_by_key[(row["run_name"], row["seed"])].append(row)
+    for key, rows in sp_by_key.items():
         max_it = max(x["completed_iters"] for x in rows)
         last_rows = [x for x in rows if x["completed_iters"] == max_it]
         all_row = next((x for x in last_rows if x["distance"] == "all"), None)
         short_aucs = [x["auc"] for x in last_rows if isinstance(x["distance"], int) and x["distance"] <= 8 and x["auc"] is not None]
         if all_row:
-            final_metrics[key]["random_probe_auc_all"] = all_row["auc"]
-            final_metrics[key]["random_probe_ce_all"] = all_row["ce"]
-        final_metrics[key]["random_probe_auc_short_le8"] = (
+            final_metrics[key]["safe_probe_auc_all"] = all_row["auc"]
+            final_metrics[key]["safe_probe_ce_all"] = all_row["ce"]
+        final_metrics[key]["safe_probe_auc_short_le8"] = (
             round(float(np.mean(short_aucs)), 6) if short_aucs else None
         )
 
@@ -981,7 +1061,7 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
     runs_present = sorted(set(r["run_name"] for r in per_seed_runs))
     metric_keys = [
         "decisive_rate", "truncation_rate", "decisive_games_per_hour", "mean_game_length",
-        "random_probe_auc_all", "random_probe_auc_short_le8", "random_probe_ce_all",
+        "safe_probe_auc_all", "safe_probe_auc_short_le8", "safe_probe_ce_all",
         "strength_score_solver_off", "strength_win_rate_solver_off", "strength_cap_rate_solver_off",
         "strength_score_solver_on", "strength_win_rate_solver_on",
     ]
@@ -1036,6 +1116,14 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
                 "sem_diff": stats["sem"],
             })
 
+    probes_block = {
+        "primary_probe": "safe_probe",
+        "safe_probe": safe_probe_meta,
+        "eval_probe": eval_probe_meta,
+    }
+    if a.include_uniform_probe and uniform_probe_meta is not None:
+        probes_block["uniform_probe"] = uniform_probe_meta
+
     summary = {
         "experiment": {
             "exp_dir": str(exp_dir),
@@ -1048,19 +1136,18 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
             "archive_generation_seconds": exp_man.get("archive_generation_seconds", 0.0),
             "base_models": exp_man.get("base_models", {}),
         },
-        "probes": {
-            "random_probe": random_probe_meta,
-            "eval_probe": eval_probe_meta,
-        },
+        "probes": probes_block,
         "per_seed_runs": per_seed_runs,
         "aggregate_by_run": aggregate_by_run,
         "paired_differences": paired_diff_rows,
         "selfplay_by_iter": selfplay_iter_rows,
         "selfplay_by_source_distance": selfplay_sd_rows,
-        "random_probe_results": random_probe_rows,
+        "safe_probe_results": safe_probe_rows,
         "eval_probe_results": eval_probe_rows,
         "strength_results": strength_rows,
     }
+    if a.include_uniform_probe:
+        summary["uniform_probe_results"] = uniform_probe_rows
 
     out_dir = exp_dir / "summary"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1082,8 +1169,10 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
     write_csv(out_dir / "runs_per_seed.csv", per_seed_runs)
     write_csv(out_dir / "selfplay_by_iter.csv", selfplay_iter_rows)
     write_csv(out_dir / "selfplay_by_source_distance.csv", selfplay_sd_rows)
-    write_csv(out_dir / "random_probe.csv", random_probe_rows, fieldnames=probe_cols)
+    write_csv(out_dir / "safe_probe.csv", safe_probe_rows, fieldnames=probe_cols)
     write_csv(out_dir / "eval_probe.csv", eval_probe_rows, fieldnames=probe_cols)
+    if a.include_uniform_probe:
+        write_csv(out_dir / "uniform_probe.csv", uniform_probe_rows, fieldnames=probe_cols)
     write_csv(out_dir / "strength.csv", strength_rows, fieldnames=strength_cols)
     write_csv(out_dir / "paired_differences.csv", paired_diff_rows, fieldnames=diff_cols)
     print(f"[measure] wrote summary JSON and CSVs to {out_dir}", flush=True)
@@ -1112,7 +1201,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--skip-solver-on", action="store_true", help="only run primary solver-OFF matches")
     ap.add_argument("--force-eval", action="store_true", help="re-run cached strength evaluations")
     ap.add_argument("--probe-max-games", type=int, default=0,
-                    help="cap held-out random games in probe (0 = all val games)")
+                    help="cap held-out games in probe (0 = all val games)")
+    ap.add_argument("--include-uniform-probe", action="store_true",
+                    help="also build and report the legacy uniform random-game probe")
     ap.add_argument("--cpu", action="store_true", help="force CPU for probes and eval server")
     ap.add_argument("--az", default=str(ROOT / "daishogi-az"))
     ap.add_argument("--gen", default=str(ROOT / "daishogi"))

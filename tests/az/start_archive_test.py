@@ -26,24 +26,167 @@ from selfplay_test import unpack_planes  # noqa: E402
 
 
 class StartArchiveBuildAndSamplingTest(unittest.TestCase):
+    def test_safe_attack_archive_determinism_proofs_weights_and_split_isolation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a1 = Path(tmp) / "arch_w1"
+            a2 = Path(tmp) / "arch_w4"
+            a3 = Path(tmp) / "arch_diff_w"
+            a4 = Path(tmp) / "arch_diff_lim"
+            m1 = MSA.build_archive(
+                a1, seed=1, sources=("safe", "attack"),
+                safe_games=60, attack_games=12, safe_max_plies=1500,
+                attack_d_max=2, d_max=32, val_fraction=0.25, workers=1,
+            )
+            m2 = MSA.build_archive(
+                a2, seed=1, sources=("safe", "attack"),
+                safe_games=60, attack_games=12, safe_max_plies=1500,
+                attack_d_max=2, d_max=32, val_fraction=0.25, workers=4,
+            )
+            # Byte-identical across worker counts and identical archive_id
+            self.assertEqual(m1["archive_id"], m2["archive_id"])
+            for name in ("games.jsonl", "entries.jsonl"):
+                self.assertEqual((a1 / name).read_bytes(), (a2 / name).read_bytes())
+
+            # Changing weights or ply limit MUST change archive_id
+            m3 = MSA.build_archive(
+                a3, seed=1, sources=("safe", "attack"),
+                safe_games=60, attack_games=12, safe_max_plies=1500,
+                attack_d_max=2, d_max=32, val_fraction=0.25,
+                source_weights="safe=0.5,attack=0.2,selfplay=0.3,uniform=0.0", workers=4,
+            )
+            self.assertNotEqual(m1["archive_id"], m3["archive_id"])
+            m4 = MSA.build_archive(
+                a4, seed=1, sources=("safe", "attack"),
+                safe_games=60, attack_games=12, safe_max_plies=1200,
+                attack_d_max=2, d_max=32, val_fraction=0.25, workers=4,
+            )
+            self.assertNotEqual(m1["archive_id"], m4["archive_id"])
+
+            # Engine verifies exact replay + all d=1,2,3 proofs on every safe mate game!
+            vres = MSA.verify_archive(a1)
+            self.assertEqual(vres["games_verified"], m1["counts"]["decisive_games"])
+            self.assertEqual(vres["safe_proofs_verified"], m1["by_source"]["safe"]["decisive_games"])
+            self.assertGreater(vres["safe_proofs_verified"], 0)
+            self.assertGreater(m1["by_source"]["safe"]["train_games"], 0)
+            self.assertGreater(m1["by_source"]["safe"]["val_games"], 0)
+
+            # Check attack entries obey attack_d_max = 2, and safe d=1,2,3 have proof metadata only (no wdl)
+            attack_ds = set()
+            safe_proof_ds = set()
+            for line in (a1 / "entries.jsonl").read_text().splitlines():
+                e = json.loads(line)
+                self.assertNotIn("wdl", e)
+                if e["source"] == "attack":
+                    attack_ds.add(e["distance"])
+                elif e["source"] == "safe" and "proof" in e:
+                    safe_proof_ds.add(e["distance"])
+            self.assertEqual(attack_ds, {1, 2})
+            self.assertEqual(safe_proof_ds, {1, 2, 3})
+
+            # Only training-split entries sampled; empty selfplay redistributes 0.3 over safe(0.6)/attack(0.1)
+            val_ids = {g["game_id"] for g in SA.load_archive_games(a1, split="val")}
+            train_ids = {g["game_id"] for g in SA.load_archive_games(a1, split="train")}
+            self.assertFalse(val_ids & train_ids)
+
+            arch = SA.StartArchive(d_max=32)  # default weights: safe=0.6, attack=0.1, selfplay=0.3
+            arch.load_dir(a1, split="train")
+            rng = np.random.default_rng(7)
+            src_counts = Counter()
+            for _ in range(4000):
+                spec = arch.sample(frontier_d=8, rng=rng, game_plies=64)
+                gid = spec.entry_id.rsplit("_d", 1)[0]
+                self.assertIn(gid, train_ids)
+                self.assertNotIn(gid, val_ids)
+                if spec.source == "attack":
+                    self.assertIn(spec.distance, (1, 2))
+                src_counts[spec.source] += 1
+            self.assertAlmostEqual(src_counts["safe"] / 4000, 0.6 / 0.7, delta=0.03)
+            self.assertAlmostEqual(src_counts["attack"] / 4000, 0.1 / 0.7, delta=0.03)
+            self.assertEqual(src_counts["uniform"], 0)
+
+            # Once selfplay has decisive games, weights match 0.6 / 0.1 / 0.3!
+            arch.add_selfplay_game({
+                "game_id": "g_sp1", "initial": SA.INITIAL,
+                "moves": ["1k1j", "1e1f", "2k2j", "2e2f", "3k3j", "3e3f"],
+                "result": 1, "truncated": False, "reason": "royals", "samples": [],
+            })
+            src_counts2 = Counter(arch.sample(frontier_d=8, rng=rng).source for _ in range(5000))
+            self.assertAlmostEqual(src_counts2["safe"] / 5000, 0.6, delta=0.03)
+            self.assertAlmostEqual(src_counts2["attack"] / 5000, 0.1, delta=0.025)
+            self.assertAlmostEqual(src_counts2["selfplay"] / 5000, 0.3, delta=0.03)
+
+    def test_session1_archive_still_loads_and_verifies(self):
+        # Build a synthetic schema v1 (session 1) archive with source='random'
+        with tempfile.TemporaryDirectory() as tmp:
+            a1 = Path(tmp) / "v1_arch"
+            # Generate 4 real uniform games first, then format as schema_version=1
+            a_u = Path(tmp) / "tmp_u"
+            MSA.build_archive(a_u, seed=3, sources=("uniform",), uniform_games=4, d_max=16, val_fraction=0.25)
+            games = SA.load_archive_games(a_u)
+            v1_games, v1_entries = [], []
+            for g in games:
+                g1 = dict(g)
+                g1["source"] = "random"
+                g1["game_id"] = f"random_s{g['seed']}"
+                g1.pop("policy", None)
+                v1_games.append(json.dumps(g1, separators=(",", ":"), sort_keys=True))
+                init_stm = 0 if g1["initial_sfen"].split()[1] == "b" else 1
+                for d in range(1, min(16, g1["length"]) + 1):
+                    ply = g1["length"] - d
+                    e = {
+                        "entry_id": f"{g1['game_id']}_d{d}",
+                        "game_id": g1["game_id"],
+                        "source": "random",
+                        "distance": d,
+                        "ply": ply,
+                        "stm": (init_stm + ply) % 2,
+                        "winner": g1["result"],
+                        "split": g1["split"],
+                        "seed": g1["seed"],
+                    }
+                    v1_entries.append(json.dumps(e, separators=(",", ":"), sort_keys=True))
+            gb = ("\n".join(v1_games) + "\n").encode("utf-8")
+            eb = ("\n".join(v1_entries) + "\n").encode("utf-8")
+            settings = {
+                "schema_version": 1, "seed": 3, "games_requested": 4, "d_max": 16,
+                "val_fraction": 0.25, "promotion": "default", "counter_strike": "default",
+                "max_plies": 0, "sources": ["random"],
+            }
+            aid = SA.compute_archive_id(settings, gb, eb)
+            a1.mkdir()
+            (a1 / "games.jsonl").write_bytes(gb)
+            (a1 / "entries.jsonl").write_bytes(eb)
+            (a1 / "manifest.json").write_text(json.dumps({"archive_id": aid, **settings}, indent=2) + "\n")
+
+            vres = MSA.verify_archive(a1)
+            self.assertEqual(vres["schema_version"], 1)
+            self.assertEqual(vres["games_verified"], len(games))
+            # Loads and samples under BOTH default session 1b weights and explicit session 1 weights
+            for weights in (None, {"random": 1.0, "selfplay": 1.0}):
+                arch = SA.StartArchive(source_weights=weights, d_max=16)
+                arch.load_dir(a1, split="train")
+                spec = arch.sample(frontier_d=8, rng=np.random.default_rng(1), game_plies=32)
+                self.assertEqual(spec.source, "random")
+                self.assertTrue(spec.use_history)
+
     def test_determinism_replay_and_split_isolation(self):
         with tempfile.TemporaryDirectory() as tmp:
             a1 = Path(tmp) / "arch1"
             a2 = Path(tmp) / "arch2"
             a3 = Path(tmp) / "arch3"
-            m1 = MSA.build_archive(a1, seed=10, games=8, d_max=32, val_fraction=0.25)
-            m2 = MSA.build_archive(a2, seed=10, games=8, d_max=32, val_fraction=0.25)
-            m3 = MSA.build_archive(a3, seed=11, games=8, d_max=32, val_fraction=0.25)
+            m1 = MSA.build_archive(a1, seed=10, sources=("uniform",), uniform_games=8, d_max=32, val_fraction=0.25, workers=1)
+            m2 = MSA.build_archive(a2, seed=10, sources=("uniform",), uniform_games=8, d_max=32, val_fraction=0.25, workers=4)
+            m3 = MSA.build_archive(a3, seed=11, sources=("uniform",), uniform_games=8, d_max=32, val_fraction=0.25, workers=1)
 
             # Exact byte determinism from seed
             self.assertEqual(m1["archive_id"], m2["archive_id"])
-            for name in ("manifest.json", "games.jsonl", "entries.jsonl"):
+            for name in ("games.jsonl", "entries.jsonl"):
                 self.assertEqual((a1 / name).read_bytes(), (a2 / name).read_bytes())
             # Different seed -> different archive_id
             self.assertNotEqual(m1["archive_id"], m3["archive_id"])
             # Different d_max -> different archive_id
             a4 = Path(tmp) / "arch4"
-            m4 = MSA.build_archive(a4, seed=10, games=8, d_max=16, val_fraction=0.25)
+            m4 = MSA.build_archive(a4, seed=10, sources=("uniform",), uniform_games=8, d_max=16, val_fraction=0.25)
             self.assertNotEqual(m1["archive_id"], m4["archive_id"])
 
             # Exact replay of every stored game via ./daishogi batch
@@ -57,13 +200,13 @@ class StartArchiveBuildAndSamplingTest(unittest.TestCase):
             train_game_ids = {g["game_id"] for g in SA.load_archive_games(a1, split="train")}
             self.assertFalse(val_game_ids & train_game_ids)
 
-            arch = SA.StartArchive(source_weights={"random": 1.0, "selfplay": 1.0}, d_max=32)
+            arch = SA.StartArchive(source_weights={"uniform": 1.0, "selfplay": 1.0}, d_max=32)
             arch.load_dir(a1, split="train")
             rng = np.random.default_rng(7)
             dist_counts = Counter()
             for _ in range(2000):
                 spec = arch.sample(frontier_d=8, rng=rng, game_plies=64)
-                self.assertEqual(spec.source, "random")
+                self.assertEqual(spec.source, "uniform")
                 self.assertEqual(spec.game_plies, 64)
                 self.assertTrue(spec.use_history)
                 self.assertIn(spec.distance, range(1, 9))
@@ -91,9 +234,9 @@ class StartArchiveBuildAndSamplingTest(unittest.TestCase):
     def test_source_weights_and_selfplay_decisive_archive(self):
         with tempfile.TemporaryDirectory() as tmp:
             a1 = Path(tmp) / "arch"
-            MSA.build_archive(a1, seed=5, games=4, d_max=16, val_fraction=0.25)
+            MSA.build_archive(a1, seed=5, sources=("uniform",), uniform_games=4, d_max=16, val_fraction=0.25)
             arch = SA.StartArchive(
-                source_weights=SA.parse_source_weights("random=1.0,selfplay=3.0"),
+                source_weights=SA.parse_source_weights("uniform=1.0,selfplay=3.0"),
                 d_max=16,
             )
             arch.load_dir(a1, split="train")
@@ -297,7 +440,7 @@ class RunLoopStartModesSmokeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             arch = root / "archive"
-            MSA.build_archive(arch, seed=1, games=6, d_max=16, val_fraction=0.2)
+            MSA.build_archive(arch, seed=1, sources=("safe", "attack"), safe_games=40, attack_games=8, d_max=16, val_fraction=0.2)
             base_ckpt = root / "base.pt"
             torch.manual_seed(0)
             net = M.DaiNet(16, 1, 4)

@@ -501,7 +501,11 @@ def apply_smoke_defaults(a: argparse.Namespace) -> None:
         "start_d_max": 16,
         "start_ramp_iters": 4,
         "visited_capacity": 500,
-        "archive_games": 24,
+        "archive_safe_games": 80,
+        "archive_attack_games": 32,
+        "archive_uniform_games": 24,
+        "archive_safe_max_plies": 1500,
+        "archive_attack_d_max": 2,
         "archive_d_max": 32,
         "eval_max_batch": 64,
         "lr": 1e-3,
@@ -534,7 +538,11 @@ def apply_smoke_defaults(a: argparse.Namespace) -> None:
         "start_d_max": 256,
         "start_ramp_iters": 50,
         "visited_capacity": 20_000,
-        "archive_games": 500,
+        "archive_safe_games": 2000,
+        "archive_attack_games": 400,
+        "archive_uniform_games": 200,
+        "archive_safe_max_plies": 1500,
+        "archive_attack_d_max": 2,
         "archive_d_max": 256,
         "eval_max_batch": 256,
         "lr": 1e-3,
@@ -590,9 +598,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="existing backward-start archive dir (auto-generated under exp-dir/archive if omitted)")
     ap.add_argument("--archive-seed", type=int, default=1,
                     help="seed for auto-generated start archive")
-    ap.add_argument("--archive-games", type=int, default=None)
+    ap.add_argument("--archive-sources", default="safe,attack",
+                    help="comma-separated policies for auto-generated archive (safe,attack,uniform)")
+    ap.add_argument("--archive-games", type=int, default=None,
+                    help="legacy fallback game count for uniform-only archives")
+    ap.add_argument("--archive-safe-games", type=int, default=None)
+    ap.add_argument("--archive-attack-games", type=int, default=None)
+    ap.add_argument("--archive-uniform-games", type=int, default=None)
+    ap.add_argument("--archive-safe-max-plies", type=int, default=None,
+                    help="ply limit for safe archive generation (default: global --ply-cap for full, 1500 for smoke)")
+    ap.add_argument("--archive-attack-d-max", type=int, default=None)
     ap.add_argument("--archive-d-max", type=int, default=None)
     ap.add_argument("--archive-val-fraction", type=float, default=0.2)
+    ap.add_argument("--archive-workers", type=int, default=0)
     # Optional custom-factor mode (or Session 2 init weights hook)
     ap.add_argument("--init-weights-path", default="",
                     help="optional pre-saved starting checkpoint overriding random base init (session 2 hook)")
@@ -628,7 +646,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--start-d0", type=int, default=None)
     ap.add_argument("--start-d-max", type=int, default=None)
     ap.add_argument("--start-ramp-iters", type=int, default=None)
-    ap.add_argument("--start-source-weights", default="random=1.0,selfplay=1.0")
+    ap.add_argument("--start-source-weights", default=SA.DEFAULT_SOURCE_WEIGHTS_STR)
     ap.add_argument("--no-selfplay-archive", action="store_true")
     ap.add_argument("--visited-capacity", type=int, default=None)
     ap.add_argument("--solver-mate-nodes", type=int, default=None)
@@ -673,6 +691,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             archive_id = "<will-be-generated>"
         else:
             t0 = time.time()
+            safe_mp = a.archive_safe_max_plies if a.smoke else (
+                a.archive_safe_max_plies if a.archive_safe_max_plies != 1500 else a.ply_cap
+            )
             manifest = MSA.build_archive(
                 archive_dir,
                 seed=a.archive_seed,
@@ -681,6 +702,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                 val_fraction=a.archive_val_fraction,
                 gen_bin=gen_bin,
                 promotion=a.promotion,
+                sources=a.archive_sources,
+                safe_games=a.archive_safe_games,
+                attack_games=a.archive_attack_games,
+                uniform_games=a.archive_uniform_games,
+                safe_max_plies=safe_mp,
+                attack_max_plies=safe_mp,
+                attack_d_max=a.archive_attack_d_max,
+                source_weights=a.start_source_weights,
+                workers=a.archive_workers,
             )
             archive_gen_sec = time.time() - t0
             archive_id = manifest["archive_id"]

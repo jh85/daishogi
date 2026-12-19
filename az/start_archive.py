@@ -86,10 +86,19 @@ def compute_archive_id(settings: dict, games_bytes: bytes, entries_bytes: bytes)
     return h.hexdigest()
 
 
+DEFAULT_SOURCE_WEIGHTS_STR = "safe=0.6,attack=0.1,selfplay=0.3,uniform=0.0"
+DEFAULT_SOURCE_WEIGHTS: Dict[str, float] = {
+    "safe": 0.6,
+    "attack": 0.1,
+    "selfplay": 0.3,
+    "uniform": 0.0,
+}
+
+
 def parse_source_weights(spec: str) -> Dict[str, float]:
-    """Parse 'random=1.0,selfplay=1.0' into a validated {source: weight} dict."""
+    """Parse 'safe=0.6,attack=0.1,selfplay=0.3' into a validated {source: weight} dict."""
     if not spec or not spec.strip():
-        return {"random": 1.0, "selfplay": 1.0}
+        return dict(DEFAULT_SOURCE_WEIGHTS)
     out: Dict[str, float] = {}
     for item in spec.split(","):
         item = item.strip()
@@ -117,8 +126,13 @@ def read_archive_manifest(archive_dir) -> dict:
     return json.loads(p.read_text())
 
 
-def load_archive_games(archive_dir, split: Optional[str] = None) -> List[dict]:
-    """Load source game records from an archive directory, optionally filtered by split."""
+def load_archive_games(
+    archive_dir,
+    split: Optional[str] = None,
+    source: Optional[str] = None,
+) -> List[dict]:
+    """Load source game records from an archive directory, optionally filtered
+    by split ('train'/'val') and/or source ('safe'/'attack'/'uniform'/'random')."""
     games_path = Path(archive_dir) / "games.jsonl"
     out = []
     if not games_path.exists():
@@ -129,15 +143,18 @@ def load_archive_games(archive_dir, split: Optional[str] = None) -> List[dict]:
             if not line:
                 continue
             g = json.loads(line)
-            if split is None or g.get("split") == split:
-                out.append(g)
+            if split is not None and g.get("split") != split:
+                continue
+            if source is not None and g.get("source") != source:
+                continue
+            out.append(g)
     return out
 
 
 class StartArchive:
     """Training-split backward-start archive supporting multiple configurable
-    sources (random games, per-run decisive self-play games, and optional
-    additional sources such as puzzles in session 2)."""
+    sources (safe, attack, uniform/legacy random, per-run decisive self-play,
+    and optional additional sources such as puzzles in session 2)."""
 
     def __init__(
         self,
@@ -146,7 +163,7 @@ class StartArchive:
         max_selfplay_games: int = 2000,
     ):
         self.source_weights: Dict[str, float] = dict(
-            source_weights if source_weights is not None else {"random": 1.0, "selfplay": 1.0}
+            source_weights if source_weights is not None else DEFAULT_SOURCE_WEIGHTS
         )
         self.d_max = int(d_max)
         self.max_selfplay_games = int(max_selfplay_games)
@@ -307,10 +324,22 @@ class StartArchive:
         return count
 
     def active_sources(self, frontier_d: int) -> List[Tuple[str, float, List[int]]]:
-        """Sources with positive weight and at least one entry in [1, frontier_d]."""
+        """Sources with positive weight and at least one entry in [1, frontier_d].
+        When a pool is empty, its weight is naturally redistributed over the
+        active sources (normalizing active weights to sum to 1).
+        Legacy session-1 archives (whose source is named 'random') remain
+        loadable and usable even under default session-1b weights."""
         out = []
         for src in sorted(self.by_source.keys()):
-            w = self.source_weights.get(src, 0.0)
+            if src in self.source_weights:
+                w = self.source_weights[src]
+            elif src == "random":
+                # Backward compatibility for session-1 archives loaded under default weights.
+                w = self.source_weights.get("uniform", 0.0)
+                if w <= 0.0 and "safe" not in self.by_source and "attack" not in self.by_source:
+                    w = self.source_weights.get("safe", 1.0)
+            else:
+                w = 0.0
             if w <= 0.0:
                 continue
             ds = sorted(d for d, lst in self.by_source[src].items() if 1 <= d <= frontier_d and lst)
