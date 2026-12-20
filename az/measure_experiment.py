@@ -51,6 +51,7 @@ import encode as E  # noqa: E402
 import eval_match as EM  # noqa: E402
 import heldout_loss as HL  # noqa: E402
 import model as M  # noqa: E402
+import puzzle_eval as PE  # noqa: E402
 import start_archive as SA  # noqa: E402
 
 PROBE_DISTANCES: Tuple[int, ...] = (
@@ -734,6 +735,274 @@ def eval_checkpoint_vs_random(
     return payload
 
 
+def select_heldout_starts(
+    archive_dir: Path,
+    pairs_per_phase: int = 2,
+    endgame_d: int = 12,
+    middlegame_d: int = 96,
+) -> List[dict]:
+    """Deterministically select fixed middlegame and endgame start positions
+    from the held-out (`val`) split of the start archive."""
+    val_games = [
+        g for g in SA.load_archive_games(archive_dir, split="val")
+        if g.get("source") == "safe" and g.get("reason") == "royals" and len(g.get("moves", [])) >= 6
+    ]
+    if not val_games:
+        val_games = [
+            g for g in SA.load_archive_games(archive_dir, split="val")
+            if g.get("reason") == "royals" and len(g.get("moves", [])) >= 6
+        ]
+    if not val_games or pairs_per_phase <= 0:
+        return []
+
+    starts: List[dict] = []
+    # Endgame starts: near the end of held-out games (d ~ endgame_d)
+    for idx in range(min(pairs_per_phase, len(val_games))):
+        g = val_games[idx]
+        n = len(g["moves"])
+        d = min(endgame_d, max(2, n - 2))
+        ply = n - d
+        starts.append({
+            "start_id": f"eg_{g['game_id']}_d{d}",
+            "phase": "endgame",
+            "game_id": g["game_id"],
+            "distance": d,
+            "ply": ply,
+            "initial_sfen": g.get("initial_sfen", EM.INITIAL),
+            "prefix_moves": list(g["moves"][:ply]),
+        })
+    # Middlegame starts: earlier in held-out games (d ~ middlegame_d or n//2)
+    for idx in range(min(pairs_per_phase, len(val_games))):
+        g = val_games[(idx + len(val_games) // 2) % len(val_games)]
+        n = len(g["moves"])
+        d = min(middlegame_d, max(4, n // 2))
+        if d >= n - 1:
+            d = max(2, n - 2)
+        ply = n - d
+        starts.append({
+            "start_id": f"mg_{g['game_id']}_d{d}",
+            "phase": "middlegame",
+            "game_id": g["game_id"],
+            "distance": d,
+            "ply": ply,
+            "initial_sfen": g.get("initial_sfen", EM.INITIAL),
+            "prefix_moves": list(g["moves"][:ply]),
+        })
+    return starts
+
+
+def resolve_frozen_opponent(exp_man: dict, explicit_path: str = "") -> Optional[dict]:
+    """Resolve the single frozen opponent checkpoint + its weight hash.
+    Default: seed-0 pretrained base model if available, else lowest-seed
+    pretrained model, else lowest-seed random base model."""
+    if explicit_path:
+        p = Path(explicit_path).resolve()
+        if not p.exists():
+            raise FileNotFoundError(f"--frozen-opponent not found: {p}")
+        return {
+            "label": p.stem,
+            "path": str(p),
+            "weights_sha256": M.weights_hash(p),
+            "origin": "explicit",
+        }
+    pre = exp_man.get("pretrained_models") or {}
+    if "0" in pre and Path(pre["0"]["path"]).exists():
+        p = Path(pre["0"]["path"])
+        return {
+            "label": "seed_0_pretrained",
+            "path": str(p),
+            "weights_sha256": M.weights_hash(p),
+            "origin": "pretrained_seed_0",
+        }
+    for s in sorted(pre.keys(), key=lambda x: int(x)):
+        p = Path(pre[s]["path"])
+        if p.exists():
+            return {
+                "label": f"seed_{s}_pretrained",
+                "path": str(p),
+                "weights_sha256": M.weights_hash(p),
+                "origin": f"pretrained_seed_{s}",
+            }
+    base = exp_man.get("base_models") or {}
+    for s in sorted(base.keys(), key=lambda x: int(x)):
+        p = Path(base[s]["path"])
+        if p.exists():
+            return {
+                "label": f"seed_{s}_base",
+                "path": str(p),
+                "weights_sha256": M.weights_hash(p),
+                "origin": f"base_seed_{s}",
+            }
+    return None
+
+
+def eval_checkpoint_from_heldout_starts(
+    ckpt_path: Path,
+    opponent: dict,
+    starts: Sequence[dict],
+    out_json: Path,
+    sims: int,
+    batch: int,
+    ply_cap: int,
+    game_plies: int,
+    eval_seed: int,
+    mate_nodes: int,
+    probe_depth: int,
+    probe_nodes: int,
+    az_bin: str,
+    gen_bin: str,
+    python_bin: str,
+    promotion: str = "",
+    workers: int = 2,
+    cpu: bool = False,
+) -> dict:
+    """Evaluate `ckpt_path` from fixed held-out middlegame/endgame starts
+    against ONE frozen opponent (`opponent['path']`) with paired colors and
+    equal search settings."""
+    if not starts:
+        raise ValueError("starts must be non-empty")
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    port1, port2 = free_port(), free_port()
+    srv1_log = out_json.with_suffix(".srv1.log")
+    srv2_log = out_json.with_suffix(".srv2.log")
+
+    def launch_srv(ckpt_p: str, port: int, log_p: Path):
+        cmd = [
+            python_bin, str(ROOT / "az/eval_server.py"),
+            "--port", str(port), "--checkpoint", str(ckpt_p),
+            "--max-batch", "64", "--batch-wait-ms", "1.0", "--tcp-nodelay",
+        ]
+        if cpu:
+            cmd.append("--cpu")
+        env = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
+        if cpu:
+            env["CUDA_VISIBLE_DEVICES"] = ""
+        lf = open(log_p, "w")
+        proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, env=env)
+        return proc, lf
+
+    t0 = time.time()
+    srv1, lf1 = launch_srv(str(ckpt_path), port1, srv1_log)
+    srv2, lf2 = launch_srv(opponent["path"], port2, srv2_log)
+    try:
+        deadline = time.monotonic() + 120
+        for proc, lp in ((srv1, srv1_log), (srv2, srv2_log)):
+            while True:
+                txt = lp.read_text() if lp.exists() else ""
+                if "serving" in txt:
+                    break
+                if proc.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError(f"eval_server failed to start ({lp}): {txt[-1000:]}")
+                time.sleep(0.1)
+
+        rules = EM.rule_args(promotion)
+        max_start_ply = max(int(s["ply"]) for s in starts)
+        eff_ply_cap = max(int(ply_cap), max_start_ply + int(game_plies) + 4)
+        go_cmd = (
+            f"go az --sims {sims} --batch {batch} "
+            f"--mate-nodes {mate_nodes} --probe-depth {probe_depth} --probe-nodes {probe_nodes}"
+        )
+
+        def run_start_pair(idx: int) -> List[dict]:
+            st = starts[idx]
+            az1 = EM.Player([az_bin, *rules, *EM.az_args(eff_ply_cap)], go_cmd, port=port1)
+            az2 = EM.Player([az_bin, *rules, *EM.az_args(eff_ply_cap)], go_cmd, port=port2)
+            ref = EM.random_player(gen_bin, rules=rules)
+            recs = []
+            try:
+                for color in (0, 1):
+                    moves: List[str] = []
+                    pts, reason = EM.play_game(
+                        az1, az2, ref, color,
+                        seed_base=eval_seed + idx * 2 + color,
+                        opening_plies=0, div=None, moves=moves,
+                        ply_cap=eff_ply_cap,
+                        initial_sfen=st["initial_sfen"],
+                        prefix_moves=st["prefix_moves"],
+                        max_plies_from_start=game_plies,
+                    )
+                    recs.append({
+                        "game": idx * 2 + color,
+                        "start_id": st["start_id"],
+                        "phase": st["phase"],
+                        "start_distance": st["distance"],
+                        "az_color": color,
+                        "score": pts,
+                        "reason": reason,
+                        "capped": reason == "moveLimit",
+                        "plies": len(moves),
+                    })
+                return recs
+            finally:
+                for p in (az1, az2, ref):
+                    p.close()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(starts))) as pool:
+            nested = list(pool.map(run_start_pair, range(len(starts))))
+        records = [r for sub in nested for r in sub]
+        records.sort(key=lambda r: r["game"])
+    finally:
+        for proc, lf in ((srv1, lf1), (srv2, lf2)):
+            proc.terminate()
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            lf.close()
+
+    elapsed = time.time() - t0
+    n_g = len(records)
+    wins = sum(1 for r in records if r["score"] == 1.0)
+    losses = sum(1 for r in records if r["score"] == 0.0)
+    draws = sum(1 for r in records if r["score"] == 0.5)
+    capped_draws = sum(1 for r in records if r["capped"])
+
+    def phase_summary(ph: str) -> dict:
+        sub = [r for r in records if r["phase"] == ph]
+        if not sub:
+            return {"games": 0, "score": None, "win_rate": None}
+        w = sum(1 for r in sub if r["score"] == 1.0)
+        d = sum(1 for r in sub if r["score"] == 0.5)
+        return {
+            "games": len(sub),
+            "wins": w,
+            "draws": d,
+            "losses": len(sub) - w - d,
+            "win_rate": round(w / len(sub), 6),
+            "score": round((w + 0.5 * d) / len(sub), 6),
+        }
+
+    payload = {
+        "checkpoint": str(ckpt_path),
+        "weights_sha256": M.weights_hash(ckpt_path),
+        "frozen_opponent": opponent,
+        "config": {
+            "starts": len(starts), "games": n_g, "sims": sims, "batch": batch,
+            "game_plies": game_plies, "mate_nodes": mate_nodes,
+            "probe_depth": probe_depth, "probe_nodes": probe_nodes,
+            "promotion": promotion,
+        },
+        "summary": {
+            "games": n_g,
+            "wins": wins,
+            "draws": draws,
+            "rules_draws": draws - capped_draws,
+            "capped_draws": capped_draws,
+            "losses": losses,
+            "win_rate": round(wins / max(n_g, 1), 6),
+            "score": round((wins + 0.5 * draws) / max(n_g, 1), 6),
+            "cap_rate": round(capped_draws / max(n_g, 1), 6),
+            "mean_plies": round(float(np.mean([r["plies"] for r in records])), 2),
+            "middlegame": phase_summary("middlegame"),
+            "endgame": phase_summary("endgame"),
+            "elapsed_seconds": round(elapsed, 3),
+        },
+        "games": records,
+    }
+    out_json.write_text(json.dumps(payload, indent=2) + "\n")
+    return payload
+
+
 # --- Checkpoint discovery & summary aggregation ------------------------------
 
 def discover_checkpoints(run_dir: Path) -> List[dict]:
@@ -832,11 +1101,33 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
             f"Rerun A and C on the extended archive or pass --allow-mixed-archive-ids to override."
         )
 
-    # Determine shared ply_cap and promotion from first run manifest.
+    # Determine shared ply_cap, promotion, archive, and puzzle dataset from manifests.
     first_res = discovered_runs[0][3]["resolved"]
     ply_cap = int(first_res["ply_cap"])
     promotion = str(first_res.get("promotion", ""))
     archive_dir = Path(exp_man["archive_dir"]) if exp_man.get("archive_dir") else None
+    puzzle_dataset_dir_str = getattr(a, "puzzle_dataset", "") or exp_man.get("puzzle_dataset_dir", "")
+    puzzle_dataset_dir = Path(puzzle_dataset_dir_str) if puzzle_dataset_dir_str else None
+    if puzzle_dataset_dir is not None and not (puzzle_dataset_dir / "manifest.json").exists():
+        puzzle_dataset_dir = None
+    puzzle_eval_split = getattr(a, "puzzle_eval_split", "val")
+
+    # Resolve frozen opponent + fixed held-out middlegame/endgame starts.
+    frozen_opponent = None
+    heldout_starts: List[dict] = []
+    skip_heldout = getattr(a, "skip_heldout_strength", False) or a.skip_strength
+    if not skip_heldout and archive_dir and archive_dir.exists():
+        frozen_opponent = resolve_frozen_opponent(exp_man, getattr(a, "frozen_opponent", ""))
+        heldout_starts = select_heldout_starts(
+            archive_dir,
+            pairs_per_phase=int(getattr(a, "heldout_start_pairs", 2)),
+            endgame_d=int(getattr(a, "heldout_endgame_d", 12)),
+            middlegame_d=int(getattr(a, "heldout_middlegame_d", 96)),
+        )
+        if frozen_opponent and heldout_starts:
+            print(f"[measure] held-out starts: {len(heldout_starts)} fixed positions "
+                  f"(endgame+middlegame) vs frozen opponent {frozen_opponent['label']} "
+                  f"(sha256={frozen_opponent['weights_sha256'][:12]})", flush=True)
 
     # 1. Build / load fixed primary distance probe from held-out `safe` mate games.
     #    The legacy uniform random-game probe is only built if --include-uniform-probe.
@@ -859,45 +1150,64 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
             print(f"[measure] uniform probe (opt-in legacy): {uniform_probe_meta['positions']} positions "
                   f"from {uniform_probe_meta['source_games']} held-out uniform games", flush=True)
 
-    # 2. Collect self-play stats, score probes at every checkpoint (incl. iter 0),
-    #    and run strength evaluations (solver OFF primary + solver ON secondary).
+    # 2. Collect self-play stats, score probes & puzzle metrics at every checkpoint
+    #    (incl. iter 0), and run strength evaluations (vs random + held-out starts).
     per_seed_runs: List[dict] = []
     selfplay_iter_rows: List[dict] = []
     selfplay_sd_rows: List[dict] = []
     pooled_sd_raw: Dict[Tuple[str, str, Optional[int]], dict] = {}
     safe_probe_rows: List[dict] = []
     uniform_probe_rows: List[dict] = []
+    puzzle_metric_rows: List[dict] = []
     strength_rows: List[dict] = []
+    heldout_strength_rows: List[dict] = []
 
-    # Cache probe & strength results by checkpoint weights_sha256 so shared
-    # iteration-0 anchor.pt is evaluated once per seed without redundant compute.
+    # Cache probe, puzzle, & strength results by checkpoint weights_sha256 so
+    # shared iteration-0 anchor.pt is evaluated once per seed without redundant compute.
     safe_probe_cache: Dict[str, List[dict]] = {}
     uniform_probe_cache: Dict[str, List[dict]] = {}
+    puzzle_metric_cache: Dict[str, dict] = {}
     strength_cache: Dict[Tuple, dict] = {}
+    heldout_strength_cache: Dict[Tuple, dict] = {}
     pooled_eval_games: List[dict] = []
     seen_eval_traces = set()
+    pretrained_models_map = exp_man.get("pretrained_models") or {}
 
     for rname, seed, rdir, rm in discovered_runs:
         spec = rm["resolved"]
         sp = analyze_run_selfplay(rdir)
         ckpts = discover_checkpoints(rdir)
         final_updates = ckpts[-1]["updates"] if ckpts else 0
-        elapsed = float(rm.get("total_elapsed_seconds", 0.0))
+        selfplay_elapsed = float(rm.get("total_elapsed_seconds", 0.0))
+        # Accounting: charge pretraining cost to EVERY pretrained run even when
+        # the checkpoint is reused across B, D, D-visited, D-initial.
+        is_tsume = (spec.get("init_factor") == "tsume" or bool(spec.get("pretrained_weight_hash")))
+        pre_info = pretrained_models_map.get(str(seed), {}) if is_tsume else {}
+        pretrain_updates = int(pre_info.get("steps", 0)) if is_tsume else 0
+        pretrain_elapsed = float(pre_info.get("elapsed_seconds", 0.0)) if is_tsume else 0.0
+        total_updates = final_updates + pretrain_updates
+        total_elapsed = selfplay_elapsed + pretrain_elapsed
         t = sp["totals"]
-        dec_per_hr = (t["decisive"] / (elapsed / 3600.0)) if elapsed > 0 else 0.0
+        dec_per_hr = (t["decisive"] / (total_elapsed / 3600.0)) if total_elapsed > 0 else 0.0
 
         per_seed_runs.append({
             "run_name": rname,
             "seed": seed,
             "value_factor": spec["value_factor"],
             "start_factor": spec["start_factor"],
+            "init_factor": spec.get("init_factor", "random"),
             "value_target": spec["value_target"],
             "start_mode": spec["start_mode"],
+            "puzzle_fraction": float(spec.get("puzzle_fraction", 0.0)),
             "mate_nodes": spec["mate_nodes"],
             "games": t["games"],
             "plies": t["total_plies"],
             "updates": final_updates,
-            "elapsed_seconds": round(elapsed, 3),
+            "pretrain_updates": pretrain_updates,
+            "total_updates": total_updates,
+            "selfplay_elapsed_seconds": round(selfplay_elapsed, 3),
+            "pretrain_elapsed_seconds": round(pretrain_elapsed, 3),
+            "elapsed_seconds": round(total_elapsed, 3),
             "decisive_games": t["decisive"],
             "sente_wins": t["sente_wins"],
             "gote_wins": t["gote_wins"],
@@ -911,7 +1221,10 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
             "mean_game_length": t["mean_plies_after_start"],
             "median_game_length": t["median_plies_after_start"],
             "decisive_games_per_hour": round(dec_per_hr, 2),
+            "archive_id": spec.get("archive_id", ""),
+            "puzzle_dataset_id": spec.get("puzzle_dataset_id", ""),
             "base_weight_hash": spec.get("base_weight_hash", ""),
+            "pretrained_weight_hash": spec.get("pretrained_weight_hash", ""),
         })
 
         for row in sp["by_iter"]:
@@ -968,6 +1281,37 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
                         "weights_sha256": wh[:16],
                         **prow,
                     })
+
+        # Score raw-network puzzle metrics (forgetting + near-miss overconfidence)
+        # at EVERY saved checkpoint, including iteration 0, without search.
+        if puzzle_dataset_dir is not None:
+            for c in ckpts:
+                wh = c["weights_sha256"]
+                if wh not in puzzle_metric_cache:
+                    puzzle_metric_cache[wh] = PE.evaluate_puzzle_dataset(
+                        c["path"], puzzle_dataset_dir, split=puzzle_eval_split,
+                        device=device, gen_bin=a.gen, ply_cap=ply_cap,
+                    )
+                pm = puzzle_metric_cache[wh]
+                puzzle_metric_rows.append({
+                    "run_name": rname,
+                    "seed": seed,
+                    "checkpoint": c["label"],
+                    "completed_iters": c["completed_iters"],
+                    "updates": c["updates"],
+                    "weights_sha256": wh[:16],
+                    "split": pm["split"],
+                    "n_supervised": pm["n_supervised"],
+                    "wdl_loss": pm["wdl_loss"],
+                    "win_wdl_loss": pm["win_wdl_loss"],
+                    "loss_wdl_loss": pm["loss_wdl_loss"],
+                    "policy_loss": pm["policy_loss"],
+                    "policy_top1": pm["policy_top1"],
+                    "policy_mass": pm["policy_mass"],
+                    "policy_masked_share": pm["policy_masked_share"],
+                    "near_miss_n": pm["near_miss_n"],
+                    "near_miss_mean_p_win": pm["near_miss_mean_p_win"],
+                })
 
         # Strength evaluations vs random (paired colors, solver off & on).
         if not a.skip_strength and ckpts:
@@ -1040,6 +1384,71 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
                                     "moves": g["moves"],
                                     "result": int(g["result"]),
                                 })
+
+        # Strength from fixed held-out middlegame/endgame starts vs ONE frozen opponent.
+        if not skip_heldout and frozen_opponent and heldout_starts and ckpts:
+            if a.eval_ckpts == "last":
+                hs_list = [ckpts[0], ckpts[-1]] if len(ckpts) > 1 else [ckpts[0]]
+            else:
+                hs_list = ckpts
+            solver_modes = [("off", 0, 0, a.eval_probe_nodes)]
+            if not a.skip_solver_on:
+                solver_modes.append(("on", a.eval_mate_nodes, a.eval_probe_depth, a.eval_probe_nodes))
+            hs_game_plies = int(getattr(a, "heldout_game_plies", 0) or first_res.get("game_plies", 64))
+            for c in hs_list:
+                for sm_name, mn, pd, pn in solver_modes:
+                    out_json = (
+                        exp_dir / "eval_heldout" / rname / f"seed_{seed}"
+                        / f"{c['label']}_solver_{sm_name}.json"
+                    )
+                    cache_key = (
+                        c["weights_sha256"], frozen_opponent["weights_sha256"],
+                        sm_name, len(heldout_starts), a.eval_sims, a.eval_batch,
+                        hs_game_plies, a.eval_seed + seed * 1000, mn, pd, pn,
+                    )
+                    if out_json.exists() and not a.force_eval:
+                        payload = json.loads(out_json.read_text())
+                    elif cache_key in heldout_strength_cache:
+                        payload = heldout_strength_cache[cache_key]
+                        out_json.parent.mkdir(parents=True, exist_ok=True)
+                        out_json.write_text(json.dumps(payload, indent=2) + "\n")
+                    else:
+                        print(f"[eval-heldout] {rname} seed={seed} {c['label']} solver={sm_name} "
+                              f"({2 * len(heldout_starts)} games vs {frozen_opponent['label']}, {a.eval_sims} sims)",
+                              flush=True)
+                        payload = eval_checkpoint_from_heldout_starts(
+                            c["path"], frozen_opponent, heldout_starts, out_json,
+                            sims=a.eval_sims, batch=a.eval_batch, ply_cap=ply_cap,
+                            game_plies=hs_game_plies, eval_seed=a.eval_seed + seed * 1000,
+                            mate_nodes=mn, probe_depth=pd, probe_nodes=pn,
+                            az_bin=a.az, gen_bin=a.gen, python_bin=a.python,
+                            promotion=promotion, workers=a.eval_workers, cpu=a.cpu,
+                        )
+                    heldout_strength_cache[cache_key] = payload
+                    s = payload["summary"]
+                    heldout_strength_rows.append({
+                        "run_name": rname,
+                        "seed": seed,
+                        "checkpoint": c["label"],
+                        "completed_iters": c["completed_iters"],
+                        "updates": c["updates"],
+                        "solver": sm_name,
+                        "frozen_opponent": frozen_opponent["label"],
+                        "frozen_opponent_sha256": frozen_opponent["weights_sha256"][:16],
+                        "eval_games": s["games"],
+                        "eval_sims": a.eval_sims,
+                        "wins": s["wins"],
+                        "draws": s["draws"],
+                        "rules_draws": s["rules_draws"],
+                        "capped_draws": s["capped_draws"],
+                        "losses": s["losses"],
+                        "win_rate": s["win_rate"],
+                        "score": s["score"],
+                        "middlegame_score": s["middlegame"]["score"],
+                        "endgame_score": s["endgame"]["score"],
+                        "cap_rate": s["cap_rate"],
+                        "mean_plies": s["mean_plies"],
+                    })
 
     # 3. Second probe from pooled decisive evaluation games, reported separately.
     eval_probe_rows: List[dict] = []
@@ -1116,13 +1525,36 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
         final_metrics[(rname, seed)][f"strength_win_rate_solver_{solver}"] = last["win_rate"]
         final_metrics[(rname, seed)][f"strength_cap_rate_solver_{solver}"] = last["cap_rate"]
 
+    pm_by_key = defaultdict(list)
+    for row in puzzle_metric_rows:
+        pm_by_key[(row["run_name"], row["seed"])].append(row)
+    for key, rows in pm_by_key.items():
+        max_it = max(x["completed_iters"] for x in rows)
+        last = next(x for x in rows if x["completed_iters"] == max_it)
+        final_metrics[key]["puzzle_wdl_loss"] = last["wdl_loss"]
+        final_metrics[key]["puzzle_policy_top1"] = last["policy_top1"]
+        final_metrics[key]["puzzle_policy_mass"] = last["policy_mass"]
+        final_metrics[key]["near_miss_mean_p_win"] = last["near_miss_mean_p_win"]
+
+    hs_by_key = defaultdict(list)
+    for row in heldout_strength_rows:
+        hs_by_key[(row["run_name"], row["seed"], row["solver"])].append(row)
+    for (rname, seed, solver), rows in hs_by_key.items():
+        max_it = max(x["completed_iters"] for x in rows)
+        last = next(x for x in rows if x["completed_iters"] == max_it)
+        final_metrics[(rname, seed)][f"heldout_strength_score_solver_{solver}"] = last["score"]
+        final_metrics[(rname, seed)][f"heldout_strength_win_rate_solver_{solver}"] = last["win_rate"]
+
     # Aggregate across seeds per run
     runs_present = sorted(set(r["run_name"] for r in per_seed_runs))
     metric_keys = [
         "decisive_rate", "truncation_rate", "decisive_games_per_hour", "mean_game_length",
         "safe_probe_auc_all", "safe_probe_auc_short_le8", "safe_probe_ce_all",
+        "puzzle_wdl_loss", "puzzle_policy_top1", "puzzle_policy_mass", "near_miss_mean_p_win",
         "strength_score_solver_off", "strength_win_rate_solver_off", "strength_cap_rate_solver_off",
         "strength_score_solver_on", "strength_win_rate_solver_on",
+        "heldout_strength_score_solver_off", "heldout_strength_win_rate_solver_off",
+        "heldout_strength_score_solver_on", "heldout_strength_win_rate_solver_on",
     ]
     aggregate_by_run: Dict[str, dict] = {}
     for rname in runs_present:
@@ -1132,15 +1564,22 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
             "metrics": {mk: mean_std_sem([sv.get(mk) for sv in seed_vals]) for mk in metric_keys},
         }
 
-    # Paired differences: start modes under each target, and targets under each start mode
+    # Paired differences: anchor (B-A, D-C), TD(lambda) (C-A, D-B), 2x2 interaction
+    # (D-C)-(B-A), backward starts (D-D-visited, D-D-initial), plus session-1 comparisons.
     comparison_pairs = [
+        ("anchor_under_outcome", "B", "A"),
+        ("anchor_under_td_lambda", "D", "C"),
+        ("target_under_backward", "C", "A"),
+        ("target_under_backward_tsume", "D", "B"),
+        ("start_mode_under_tsume_td_lambda", "D", "D-visited"),
+        ("start_mode_under_tsume_td_lambda", "D", "D-initial"),
+        ("start_mode_under_tsume_td_lambda", "D-visited", "D-initial"),
         ("start_mode_under_outcome", "A", "A-initial"),
         ("start_mode_under_outcome", "A", "A-visited"),
         ("start_mode_under_outcome", "A-visited", "A-initial"),
         ("start_mode_under_td_lambda", "C", "C-initial"),
         ("start_mode_under_td_lambda", "C", "C-visited"),
         ("start_mode_under_td_lambda", "C-visited", "C-initial"),
-        ("target_under_backward", "C", "A"),
         ("target_under_visited", "C-visited", "A-visited"),
         ("target_under_initial", "C-initial", "A-initial"),
         ("reference_solver", "R-solver", "A"),
@@ -1168,6 +1607,34 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
                 "lhs": lhs,
                 "rhs": rhs,
                 "comparison": f"{lhs} - {rhs}",
+                "metric": mk,
+                "n_seeds": stats["n"],
+                "mean_diff": stats["mean"],
+                "std_diff": stats["std"],
+                "sem_diff": stats["sem"],
+            })
+
+    # 2x2 interaction: (D - C) - (B - A) across paired seeds having all four arms.
+    four_arm_seeds = [
+        s for s in seeds_all
+        if all((arm, s) in final_metrics for arm in ("A", "B", "C", "D"))
+    ]
+    if four_arm_seeds:
+        for mk in metric_keys:
+            inter_deltas = []
+            for s in four_arm_seeds:
+                vals = [final_metrics[(arm, s)].get(mk) for arm in ("A", "B", "C", "D")]
+                if all(v is not None for v in vals):
+                    va, vb, vc, vd = (float(x) for x in vals)
+                    inter_deltas.append((vd - vc) - (vb - va))
+            if not inter_deltas:
+                continue
+            stats = mean_std_sem(inter_deltas)
+            paired_diff_rows.append({
+                "group": "interaction_2x2",
+                "lhs": "D-C",
+                "rhs": "B-A",
+                "comparison": "(D - C) - (B - A)",
                 "metric": mk,
                 "n_seeds": stats["n"],
                 "mean_diff": stats["mean"],
@@ -1222,7 +1689,15 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
             if exp_man.get("smoke") else "",
             "archive_id": exp_man.get("archive_id", ""),
             "archive_generation_seconds": exp_man.get("archive_generation_seconds", 0.0),
+            "puzzle_dataset_id": exp_man.get("puzzle_dataset_id", ""),
+            "puzzle_generation_seconds": exp_man.get("puzzle_generation_seconds", 0.0),
             "base_models": exp_man.get("base_models", {}),
+            "pretrained_models": exp_man.get("pretrained_models", {}),
+            "frozen_opponent": frozen_opponent,
+            "heldout_starts": [
+                {"start_id": s["start_id"], "phase": s["phase"], "distance": s["distance"], "ply": s["ply"]}
+                for s in heldout_starts
+            ],
         },
         "probes": probes_block,
         "per_seed_runs": per_seed_runs,
@@ -1233,7 +1708,9 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
         "selfplay_pooled_by_source_distance": pooled_sd_rows,
         "safe_probe_results": safe_probe_rows,
         "eval_probe_results": eval_probe_rows,
+        "puzzle_metrics": puzzle_metric_rows,
         "strength_results": strength_rows,
+        "heldout_strength_results": heldout_strength_rows,
     }
     if a.include_uniform_probe:
         summary["uniform_probe_results"] = uniform_probe_rows
@@ -1246,10 +1723,22 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
         "weights_sha256", "distance", "n", "n_pos", "n_neg", "auc", "ce",
         "wdl_ce", "mean_draw_prob",
     ]
+    puzzle_cols = [
+        "run_name", "seed", "checkpoint", "completed_iters", "updates",
+        "weights_sha256", "split", "n_supervised", "wdl_loss", "win_wdl_loss",
+        "loss_wdl_loss", "policy_loss", "policy_top1", "policy_mass",
+        "policy_masked_share", "near_miss_n", "near_miss_mean_p_win",
+    ]
     strength_cols = [
         "run_name", "seed", "checkpoint", "completed_iters", "updates", "solver",
         "eval_games", "eval_sims", "wins", "draws", "rules_draws", "capped_draws",
         "losses", "win_rate", "score", "cap_rate", "mean_plies",
+    ]
+    heldout_strength_cols = [
+        "run_name", "seed", "checkpoint", "completed_iters", "updates", "solver",
+        "frozen_opponent", "frozen_opponent_sha256", "eval_games", "eval_sims",
+        "wins", "draws", "rules_draws", "capped_draws", "losses", "win_rate",
+        "score", "middlegame_score", "endgame_score", "cap_rate", "mean_plies",
     ]
     diff_cols = [
         "group", "lhs", "rhs", "comparison", "metric", "n_seeds",
@@ -1261,9 +1750,13 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
     write_csv(out_dir / "selfplay_pooled_by_source_distance.csv", pooled_sd_rows)
     write_csv(out_dir / "safe_probe.csv", safe_probe_rows, fieldnames=probe_cols)
     write_csv(out_dir / "eval_probe.csv", eval_probe_rows, fieldnames=probe_cols)
+    if puzzle_metric_rows or puzzle_dataset_dir is not None:
+        write_csv(out_dir / "puzzle_metrics.csv", puzzle_metric_rows, fieldnames=puzzle_cols)
     if a.include_uniform_probe:
         write_csv(out_dir / "uniform_probe.csv", uniform_probe_rows, fieldnames=probe_cols)
     write_csv(out_dir / "strength.csv", strength_rows, fieldnames=strength_cols)
+    if heldout_strength_rows or (frozen_opponent and heldout_starts and not skip_heldout):
+        write_csv(out_dir / "heldout_strength.csv", heldout_strength_rows, fieldnames=heldout_strength_cols)
     write_csv(out_dir / "paired_differences.csv", paired_diff_rows, fieldnames=diff_cols)
     print(f"[measure] wrote summary JSON and CSVs to {out_dir}", flush=True)
     return summary
@@ -1287,9 +1780,20 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="probe-depth for solver-ON evaluation")
     ap.add_argument("--eval-probe-nodes", type=int, default=500,
                     help="probe-nodes for solver-ON evaluation")
-    ap.add_argument("--skip-strength", action="store_true", help="skip vs-random matches")
+    ap.add_argument("--skip-strength", action="store_true", help="skip vs-random and held-out-start matches")
+    ap.add_argument("--skip-heldout-strength", action="store_true", help="skip held-out-start matches vs frozen opponent")
     ap.add_argument("--skip-solver-on", action="store_true", help="only run primary solver-OFF matches")
     ap.add_argument("--force-eval", action="store_true", help="re-run cached strength evaluations")
+    ap.add_argument("--puzzle-dataset", default="", help="override puzzle dataset dir for raw-net puzzle metrics")
+    ap.add_argument("--puzzle-eval-split", choices=["val", "eval"], default="val")
+    ap.add_argument("--frozen-opponent", default="",
+                    help="checkpoint path of frozen opponent for held-out-start matches (default: seed-0 pretrained base)")
+    ap.add_argument("--heldout-start-pairs", type=int, default=2,
+                    help="number of fixed held-out starts per phase (middlegame & endgame; each played with paired colors)")
+    ap.add_argument("--heldout-endgame-d", type=int, default=12)
+    ap.add_argument("--heldout-middlegame-d", type=int, default=96)
+    ap.add_argument("--heldout-game-plies", type=int, default=0,
+                    help="max plies per held-out-start match (0 = use run's game_plies)")
     ap.add_argument("--probe-max-games", type=int, default=0,
                     help="cap held-out games in probe (0 = all val games)")
     ap.add_argument("--include-uniform-probe", action="store_true",

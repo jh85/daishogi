@@ -129,5 +129,72 @@ class MeasureExperimentTest(unittest.TestCase):
             self.assertTrue((sdir / "uniform_probe.csv").exists())
 
 
+class TsumeMeasurementsTest(unittest.TestCase):
+    def test_tsume_puzzle_metrics_heldout_starts_accounting_and_interaction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cmd = [
+                sys.executable, str(ROOT / "az/experiment.py"),
+                "--exp-dir", tmp, "--runs", "A", "B", "C", "D", "--seeds", "1",
+                "--smoke", "--cpu",
+                "--d-model", "16", "--blocks", "1", "--heads", "4",
+                "--workers", "2", "--games", "2", "--sims", "4", "--batch", "4",
+                "--train-steps", "2", "--train-batch", "4", "--iterations", "1",
+                "--ply-cap", "24", "--game-plies", "10", "--skip-plies", "0",
+                "--archive-safe-games", "60", "--archive-attack-games", "8", "--archive-d-max", "16",
+                "--puzzle-constructed-families", "10", "--puzzle-constructed-reps", "4",
+                "--puzzle-max-len", "3", "--puzzle-nodes", "15000", "--puzzle-complete-nodes", "10000",
+                "--pretrain-steps", "4", "--pretrain-batch", "8", "--pretrain-warmup-steps", "1",
+                "--start-d0", "4", "--start-d-max", "8", "--start-ramp-iters", "2",
+            ]
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
+
+            mcmd = [
+                sys.executable, str(ROOT / "az/measure_experiment.py"),
+                "--exp-dir", tmp, "--eval-games", "2", "--eval-sims", "4",
+                "--eval-batch", "4", "--eval-mate-nodes", "100",
+                "--eval-probe-depth", "2", "--eval-probe-nodes", "100",
+                "--heldout-start-pairs", "1", "--heldout-game-plies", "8",
+                "--cpu",
+            ]
+            rm = subprocess.run(mcmd, capture_output=True, text=True, timeout=300)
+            self.assertEqual(rm.returncode, 0, rm.stdout[-2000:] + rm.stderr[-2000:])
+
+            sdir = Path(tmp) / "summary"
+            summary = json.loads((sdir / "summary.json").read_text())
+
+            # Separate puzzle generation timing & frozen opponent hash recorded
+            self.assertIn("puzzle_generation_seconds", summary["experiment"])
+            self.assertGreater(summary["experiment"]["puzzle_generation_seconds"], 0.0)
+            fo = summary["experiment"]["frozen_opponent"]
+            self.assertIsNotNone(fo)
+            self.assertEqual(len(fo["weights_sha256"]), 64)
+            self.assertEqual(fo["weights_sha256"], summary["experiment"]["pretrained_models"]["1"]["weights_sha256"])
+
+            # Pretraining cost charged to BOTH B and D even though checkpoint was reused; 0 for A and C
+            by_run = {x["run_name"]: x for x in summary["per_seed_runs"]}
+            self.assertEqual(by_run["A"]["pretrain_updates"], 0)
+            self.assertEqual(by_run["C"]["pretrain_updates"], 0)
+            self.assertEqual(by_run["B"]["pretrain_updates"], 4)
+            self.assertEqual(by_run["D"]["pretrain_updates"], 4)
+            self.assertGreater(by_run["B"]["pretrain_elapsed_seconds"], 0.0)
+            self.assertEqual(by_run["B"]["pretrain_elapsed_seconds"], by_run["D"]["pretrain_elapsed_seconds"])
+
+            # Raw-net puzzle metrics present at iter 0 and iter 1 for all 4 runs
+            self.assertTrue((sdir / "puzzle_metrics.csv").exists())
+            pm_iters = sorted(set(x["completed_iters"] for x in summary["puzzle_metrics"]))
+            self.assertEqual(pm_iters, [0, 1])
+
+            # Held-out starts strength present with both solver OFF and ON
+            self.assertTrue((sdir / "heldout_strength.csv").exists())
+            hs_solvers = sorted(set(x["solver"] for x in summary["heldout_strength_results"]))
+            self.assertEqual(hs_solvers, ["off", "on"])
+
+            # Paired differences include B-A, D-C, C-A, D-B, and 2x2 interaction (D-C)-(B-A)
+            comps = set(x["comparison"] for x in summary["paired_differences"])
+            for want in ("B - A", "D - C", "C - A", "D - B", "(D - C) - (B - A)"):
+                self.assertIn(want, comps)
+
+
 if __name__ == "__main__":
     unittest.main()

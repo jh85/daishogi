@@ -66,14 +66,13 @@ def _legal_moves_batch(
                 prefix = r.get("prefix_moves") or []
                 root_sf = r.get("root_sfen") or r["sfen"]
                 pos_cmd = f"position sfen {root_sf}" + (" moves " + " ".join(prefix) if prefix else "")
-                proc.stdin.write(f"{pos_cmd}\nmoves\n")
+                proc.stdin.write(f"{pos_cmd}\nlegal\n")
                 proc.stdin.flush()
                 line = proc.stdout.readline().strip()
-                if line.startswith("moves"):
-                    parts = line.split()
-                    out.append(parts[1:])
-                else:
-                    out.append([])
+                if not line.startswith("legal"):
+                    raise RuntimeError(f"daishogi batch legal failed for {pos_cmd!r}: {line!r}")
+                parts = line.split()
+                out.append(parts[1:])
             proc.stdin.write("quit\n")
             proc.stdin.flush()
             proc.wait(timeout=30)

@@ -151,6 +151,8 @@ class VerifiedPuzzleDatasetTest(unittest.TestCase):
             ev = PE.evaluate_puzzle_dataset(ckpt, ds1, split="val", device="cpu")
             self.assertIsNotNone(ev["wdl_loss"])
             self.assertTrue(np.isfinite(ev["wdl_loss"]))
+            if ev["n_policy_unmasked"] > 0:
+                self.assertGreater(ev["policy_mass"], 0.0)
             if ev["near_miss_n"] > 0:
                 self.assertGreaterEqual(ev["near_miss_mean_p_win"], 0.0)
                 self.assertLessEqual(ev["near_miss_mean_p_win"], 1.0)

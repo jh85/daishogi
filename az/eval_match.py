@@ -101,20 +101,28 @@ def az_args(ply_cap):
 
 
 def play_game(az, opp, ref, az_color, seed_base, opening_plies=0, div=None,
-              moves=None, ply_cap=PLY_CAP):
+              moves=None, ply_cap=PLY_CAP, initial_sfen=INITIAL, prefix_moves=(),
+              max_plies_from_start=None):
     """az_color: 0 = az plays sente. Returns (1/0.5/0 from AZ's view, reason)."""
     players = [az, opp] if az_color == 0 else [opp, az]
     # Reseed the net players per game so temperature sampling differs.
     for i, p in enumerate(dict.fromkeys(players)):
         if p.port is not None:
             p.cmd(f"seed {seed_base * 1009 + i}", "ok")
-    ref.position(INITIAL, [])
+    prefix = list(prefix_moves)
+    ref.position(initial_sfen, prefix)
     moves = [] if moves is None else moves
+    init_stm = 0 if initial_sfen.split()[1] == "b" else 1
+
+    def full_moves():
+        return prefix + moves if prefix else moves
 
     def result():
         end = adjudicate(ref)
         if end is None:
-            return (0.5, "moveLimit") if len(moves) >= ply_cap else None
+            if max_plies_from_start is not None:
+                return (0.5, "moveLimit") if len(moves) >= max_plies_from_start else None
+            return (0.5, "moveLimit") if len(prefix) + len(moves) >= ply_cap else None
         winner, reason = end
         if winner is None:
             return 0.5, reason
@@ -123,14 +131,14 @@ def play_game(az, opp, ref, az_color, seed_base, opening_plies=0, div=None,
     # Optional opening diversification: `div` plays random moves first, so
     # deterministic AZ-vs-AZ pairings don't replay one line every game.
     for _ in range(opening_plies):
-        moves.append(div.move(INITIAL, moves))
+        moves.append(div.move(initial_sfen, full_moves()))
         ref.cmd(f"move {moves[-1]}", "ok")
         done = result()
         if done:
             return done
     while True:
-        side = len(moves) % 2
-        best = players[side].move(INITIAL, moves)
+        side = (init_stm + len(prefix) + len(moves)) % 2
+        best = players[side].move(initial_sfen, full_moves())
         if best in ("resign", "none"):
             winner = 1 - side
             return (1.0 if winner == az_color else 0.0), "resign"

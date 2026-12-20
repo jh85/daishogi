@@ -1,18 +1,22 @@
-# Backward-Start Self-Play and TD(λ) Value Targets for Dai Shogi AlphaZero
+# Backward-Start Self-Play, TD(λ) Targets, Tsume Pretraining, and the Puzzle Anchor for Dai Shogi AlphaZero
 
 This document describes the reproducible experiment framework built on commit
 `359d3b5` (`daishogi`, branch `backward-starts`) to test whether building value
 understanding **backward from the end of the game** breaks the 1,500-ply draw-cap
 bottleneck in Dai Shogi AlphaZero self-play.
 
-> **Scope of Sessions 1 and 1b:** Session 1 implemented TD(λ) value targets,
+> **Scope of Sessions 1, 1b, and 2:** Session 1 implemented TD(λ) value targets,
 > explicit truncation handling, backward and visited-state start modes, the
 > reproducible launcher, and measurement tooling. Session 1b replaced the
 > default uniformly random start source and distance probe with `safe` true-mate
 > games plus short-distance `attack` starts, and added start-behavior
-> diagnostics. No tsume pretraining is included yet; Session 2 will add
-> tsume-pretrained starting weights (`INIT_WEIGHTS`) and puzzle sources on top
-> of this framework.
+> diagnostics. Session 2 adds verified offline tsume puzzle & near-miss
+> generation (`src/proof.*`, `tools/puzzlegen`, `az/make_puzzles.py`),
+> schema-v3 extended start archives (`puzzle` and `near_miss` sources),
+> puzzle-only supervised pretraining (`az/pretrain.py`), the 5% puzzle anchor
+> in self-play batches (`B`, `D`, `D-visited`, `D-initial`), raw-network puzzle
+> / near-miss overconfidence tracking, held-out middlegame/endgame strength
+> matches against a frozen opponent, and 2×2 interaction accounting.
 
 ---
 
@@ -22,7 +26,7 @@ Dai Shogi games typically last 300–2,000 plies. Under standard initial-positio
 self-play with a 1,500-ply cap, once the agent stops blundering its last royal,
 most games hit the cap and teach only "draw".
 
-We test two mechanisms:
+We test three mechanisms:
 
 1. **Backward starts (`--start-mode backward`).** Begin self-play near the end of
    decisive games (distance $d \in [1, D]$ plies before the final capture) and
@@ -33,22 +37,35 @@ We test two mechanisms:
    value head on TD(λ) targets built over the remaining trajectory ($\gamma = 1$,
    zero intermediate rewards, no hard horizon cutoff) with the rules outcome as
    the boundary and bootstrapping at truncation.
+3. **Tsume pretraining and the puzzle anchor (`init_factor = tsume`).** Train
+   the network on verified proven mates before self-play (`az/pretrain.py`,
+   default policy weight `1.0`, value weight `0.25`) and mix 5% proven training
+   puzzles into every later self-play batch (`--puzzle-fraction 0.05`) with the
+   same loss weights and proven labels (never TD targets), so exact endgame
+   knowledge stays anchored while spreading backward.
 
 ### Research questions
 
 1. Do backward starts produce more decisive games and better value predictions
    than starting from the initial position only, or than restarting from arbitrary
    visited states?
-2. Does the TD(λ) value target improve value accuracy and playing strength under
-   each start mode?
+2. Does each of the puzzle anchor and the TD(λ) value target help when backward
+   starts are on? Do the two need each other (positive interaction)?
+3. Does the full method (`D`) beat the same method with visited-state starts
+   (`D-visited`) and initial-position-only starts (`D-initial`)?
 
-### Pre-registered expectations (recorded before any long run)
+### Pre-registered predictions (recorded before any long run)
 
 - **Decisive rate:** Backward starts will yield a higher decisive game rate than
   both Go-Exploit-style visited-state starts and initial-position starts.
 - **Backward wave:** On the held-out `safe`-mate distance probe, raw-network
   value accuracy (cross-entropy per distance and pooled AUC) will improve at
   short distances to the end first, then propagate backward to larger distances.
+- **Session 2 main 2×2 & start-mode predictions:**
+  - `C` is no better than `A` (without the anchor, TD(λ) alone does not gain).
+  - `D` beats `B` (with the anchor, TD(λ) propagates exact endgame value backward).
+  - The 2×2 interaction `(D - C) - (B - A)` is positive.
+  - `D` beats both `D-visited` and `D-initial`.
 
 ### Why uniformly random starts were replaced (Session 1b)
 
@@ -88,7 +105,28 @@ redistributed proportionally over the active sources.
 
 ---
 
-## 2. Experimental Design and Run Table
+## 2. Experimental Design and Run Tables
+
+### Session 2 main 2×2 + start-mode comparison (`--runs tsume`)
+
+| Run | Initial weights | Proven puzzles in each batch | Value target | Self-play starts |
+| --- | --- | --- | --- | --- |
+| `A` | Random initialization (`base.pt`) | none (`0%`) | Final outcome (`outcome`, truncated masked) | `backward` |
+| `B` | Tsume pretrained (`pretrained.pt`) | `5%` (`pw=1.0, vw=0.25`) | Final outcome (`outcome`, truncated masked) | `backward` |
+| `C` | Same weights as `A` (`base.pt`) | none (`0%`) | TD(λ), $\lambda = 0.9$, search source | `backward` |
+| `D` | Same weights as `B` (`pretrained.pt`) | `5%` (`pw=1.0, vw=0.25`) | TD(λ), $\lambda = 0.9$, search source | `backward` |
+| `D-visited` | Same weights as `B` (`pretrained.pt`) | `5%` (`pw=1.0, vw=0.25`) | TD(λ), $\lambda = 0.9$, search source | `visited` (Go-Exploit-style) |
+| `D-initial` | Same weights as `B` (`pretrained.pt`) | `5%` (`pw=1.0, vw=0.25`) | TD(λ), $\lambda = 0.9$, search source | `initial` (initial position only) |
+
+> **Important (archive comparability):** Adding the `puzzle` and `near_miss`
+> start sources creates a schema-v3 archive with a new `archive_id`. All four
+> arms of the main 2×2 (`A`, `B`, `C`, `D`) **must** use the same extended
+> archive: `A` and `C` must be rerun on the extended archive before comparing
+> them with `B` and `D`. `az/measure_experiment.py` refuses to compare runs
+> with different `archive_id`s unless `--allow-mixed-archive-ids` is explicitly
+> passed.
+
+### Session 1 full reference table (`--runs all`)
 
 | Run | Value target | Self-play starts | Mate solver in self-play |
 | --- | --- | --- | --- |
@@ -185,178 +223,335 @@ and does not alter the encoder's denominator (`plyCap()`).
 - **Legacy uniform probe (`uniform_probe`):** Built and reported only when
   `--include-uniform-probe` is passed to `az/measure_experiment.py`.
 
+### Verified offline puzzles, proof conventions, and synthetic history (Session 2)
+
+- **Actual plies to termination:** All puzzle depths record actual plies through
+  the terminal move (including the final royal capture). One complete multi-leg
+  Lion move counts as **1 ply**. Under this convention (matching
+  `tools/puzzlegen.cpp`), an immediate capture of the last royal takes `1` ply,
+  a conventional one-move mating threat ("1-te tsume": threat + reply + capture)
+  takes `3` plies, a 3-move mate takes `5` plies, and a 5-move mate takes `7`
+  plies. Proven losing defender positions take even plies (`2`, `4`, `6`).
+- **Bounded full-legal-move proof search (`src/proof.*`, `tools/puzzlegen --verify-tsv`):**
+  Uses `dai::Game` adjudication as the authority (capture of **all** enemy
+  royals including King and Prince `+DE`, no legal moves, fourfold repetition,
+  perpetual check, active `--promotion` and `--counter-strike` rules).
+  Single-royal `MateSolver` (`src/mate.h`) is used only as a fast candidate move
+  hint; every proven win is verified by covering **every** legal defender reply
+  (including non-evasions, immediate counter-wins, Prince creation by `DE`
+  promotion, and repetitions). Multi-royal positions and non-checking wins use
+  the bounded full-legal-move fallback. Exhausted proof budgets return
+  `unknown_budget` and are excluded (never turned into false losses or draws).
+- **Exact shortest vs. upper bound and policy masking:** Proven wins distinguish
+  `bound_type = "exact"` (all shorter depths disproved full-width) from
+  `"upper_bound"`. Policy targets are uniform over all equally short proven
+  winning first moves only when the shortest solution set is proved complete by
+  full-width search within `--complete-nodes`; otherwise (and on all proven
+  losing defender positions) the proven WDL value label is kept and policy loss
+  is masked (`policy_mask = 0.0`). All-masked minibatches are handled safely.
+- **Two primary sources + near-miss set:**
+  - `natural_safe` (`synthetic=false`): re-verifies `d = 1, 2, 3` and searches
+    further back (`d = 4..9`) in `safe`-policy games with full move history,
+    strictly preserving the start archive's `train`/`val` split (archive `val`
+    games are split into held-out `val` and `eval`, never entering `train`).
+  - `constructed` (`synthetic=true`): seeded, varied, engine-validated setups
+    near the royals (both colors, varied material, Lions, Prince/multi-royal).
+    Split by puzzle family **before** variations or losing children are created.
+  - `near_miss`: positions with at least one royal-attacking move and no proven
+    win within the bound. Stored separately under `near_miss/{train,val,eval}.jsonl`
+    for overconfidence evaluation (`near_miss_mean_p_win`) and train-split start
+    positions — **never** supervised value labels. Search-labelled contrast
+    positions (`make_puzzles.py --contrast`) are not proven and never enter
+    verified supervised sets.
+  - Cross-split canonical deduplication uses `(board, side, rule-relevant
+    lion_capture, rep_count)` invariant under 180° color flip (`eval > val > train`).
+- **Initial history assumed for synthetic positions:** Single-position initial
+  history with `rep_count = 0`, `lion_capture = '-'`, and progress plane from
+  the synthetic `move_number` (`ply = move_number - 1`).
+- **Extended schema-v3 start archive:** Adds train-split `constructed` proven
+  puzzles (distance `d` = proven plies to termination; `natural_safe` excluded
+  so safe-random mates are not added twice) and train-split non-duplicated
+  `near_miss` positions (nominal distance default `16`). Held-out `val`/`eval`
+  puzzles and near-miss positions are never used for training or as starts.
+  Default extended source weights:
+  `safe=0.5,attack=0.1,selfplay=0.25,puzzle=0.1,near_miss=0.05,uniform=0.0`.
+
 ---
 
 ## 4. Recommended Order for Long Runs
 
-Do **not** launch all 8 runs and multiple seeds immediately:
+Do **not** launch the full sweep and multiple seeds immediately:
 
-1. **First wave (one seed, core triad):** Run `A`, `C`, and `A-initial` on seed 1.
-2. **Inspect the signal before scaling:** Run `az/measure_experiment.py` and check:
+1. **First wave (one seed, `D` and `A`):** Run `D` (full method: tsume
+   pretraining + 5% puzzle anchor + TD(λ) + backward starts) and `A` (baseline:
+   random init + no anchor + final outcome + backward starts) on seed 1 using
+   the **same** extended schema-v3 archive.
+2. **Inspect the backward wave before scaling:** Run `az/measure_experiment.py`
+   and inspect:
+   - `summary/safe_probe.csv` — check whether the value-accuracy wave moves
+     backward from short distances to longer distances in `D`.
+   - `summary/puzzle_metrics.csv` — verify `D` retains raw-net puzzle accuracy
+     without catastrophic forgetting and monitor `near_miss_mean_p_win`.
    - `summary/selfplay_pooled_by_source_distance.csv` — decisive rate, ply-1
-     share, $\le 3$-ply share, median/mean plies after start, and start-STM win
-     split across `safe`, `attack`, `selfplay`, and `initial`.
-   - `summary/safe_probe.csv` — whether raw-network value CE and pooled AUC
-     improve at short distances first and move backward.
-3. **Second wave:** Launch the remaining table runs (`A-visited`, `C-visited`,
-   `C-initial`, `R-solver`, `R-legacy`), additional seeds (`--seeds 2 3 ...`),
-   and the two `C` sensitivity runs (`C-h64`, `C-network`).
+     share, $\le 3$-ply share, median/mean plies after start across `safe`,
+     `attack`, `puzzle`, `near_miss`, `selfplay`, and `initial`.
+3. **Full sweep (only if the wave moves in `D`):** Launch the remaining Session
+   2 table runs (`B`, `C`, `D-visited`, `D-initial`) on seed 1, then scale to
+   additional seeds (`--seeds 2 3 ...`) and optional Session 1 reference runs
+   (`A-visited`, `C-visited`, `A-initial`, `C-initial`, `R-solver`, `R-legacy`,
+   `C-h64`, `C-network`).
 
 ---
 
 ## 5. Copyable Commands (from a Clean Checkout)
 
-All generated archives, games, checkpoints, probes, and summaries live under
-`az/data/` (ignored by `.gitignore`).
+All generated puzzles, archives, games, checkpoints, probes, and summaries live
+under `az/data/` (ignored by `.gitignore`).
 
 ### 5.1 Build and run tests
 
 ```sh
-make -j4 daishogi daishogi-az
+make -j4 daishogi daishogi-az tools/puzzlegen
 make test
 make mate-test
 make az-test AZPY=~/venv/bin/python
 ```
 
-### 5.2 Generate and verify a deterministic `safe` + `attack` start archive
+### 5.2 Generate and verify puzzles + extended start archive (offline, no trained net)
 
-No trained network is required. Parallel `--workers` run deterministic seed
-chunks and produce byte-identical output.
+No trained network or self-play run is required. Parallel `--workers` run
+deterministic chunks and produce identical `dataset_id` / `archive_id`.
 
 ```sh
-# Smoke archive (~4 s on 8 cores: 200 safe attempts + 40 attack games, d=1..3 proofs verified)
+# 1. Build base safe + attack start archive (schema v2)
 ~/venv/bin/python az/make_start_archive.py \
-  --out az/data/archive_smoke --seed 1 --sources safe,attack \
-  --safe-games 200 --attack-games 40 --safe-max-plies 1500 \
-  --attack-d-max 2 --d-max 64 --verify-after
-
-# Full archive (~40 s on 8 cores: 2000 safe attempts ~220 true mates + 400 attack games)
-~/venv/bin/python az/make_start_archive.py \
-  --out az/data/archive_s1 --seed 1 --sources safe,attack \
+  --out az/data/exp_tsume/archive_base --seed 1 --sources safe,attack \
   --safe-games 2000 --attack-games 400 --safe-max-plies 1500 \
   --attack-d-max 2 --d-max 256 --verify-after
 
-# Optional: include legacy uniform source (weight 0 by default) for comparison
+# 2. Generate & verify offline puzzle + near-miss dataset (preserving archive split)
+~/venv/bin/python az/make_puzzles.py \
+  --out az/data/exp_tsume/puzzles --seed 1 \
+  --start-archive az/data/exp_tsume/archive_base \
+  --constructed-families 200 --constructed-reps 10 \
+  --max-len 7 --nodes 100000 --complete-nodes 50000 --verify-after
+
+# 3. Extend start archive with train-split constructed puzzles & near-miss (schema v3, new archive_id)
 ~/venv/bin/python az/make_start_archive.py \
-  --out az/data/archive_s1_with_uniform --seed 1 --sources safe,attack,uniform \
-  --safe-games 2000 --attack-games 400 --uniform-games 200 \
-  --safe-max-plies 1500 --attack-d-max 2 --d-max 256 --verify-after
+  --base-archive az/data/exp_tsume/archive_base \
+  --puzzle-dataset az/data/exp_tsume/puzzles \
+  --out az/data/exp_tsume/archive --near-miss-distance 16 --verify-after
 
-# Standalone verification of an existing archive (supports both session 1 and 1b schemas)
-~/venv/bin/python az/make_start_archive.py --verify az/data/archive_s1
+# Standalone verification commands
+~/venv/bin/python az/make_puzzles.py --verify az/data/exp_tsume/puzzles
+~/venv/bin/python az/make_start_archive.py --verify az/data/exp_tsume/archive
 ```
 
-### 5.3 Dry-run inspection
+### 5.3 Standalone puzzle-only pretraining (no `--games-dirs` or workers)
 
 ```sh
-~/venv/bin/python az/experiment.py \
-  --exp-dir az/data/exp_full --runs all --seeds 1 --dry-run
+~/venv/bin/python az/pretrain.py \
+  --dataset az/data/exp_tsume/puzzles \
+  --init-from az/data/exp_tsume/base_models/seed_1/base.pt \
+  --out az/data/exp_tsume/pretrained_models/seed_1/pretrained.pt \
+  --seed 1 --steps 500 --batch 256 --lr 1e-3 \
+  --policy-weight 1.0 --value-weight 0.25 --also-eval-final
+
+# Standalone raw-network puzzle & near-miss evaluation (no search)
+~/venv/bin/python az/puzzle_eval.py \
+  az/data/exp_tsume/pretrained_models/seed_1/pretrained.pt \
+  --dataset az/data/exp_tsume/puzzles --split val
 ```
 
-### 5.4 Small CPU-friendly smoke example (single run or all 8 runs)
+### 5.4 Dry-run inspection
 
 ```sh
-# Single run (C) on CPU
+# Session 2 6-row table (A, B, C, D, D-visited, D-initial)
 ~/venv/bin/python az/experiment.py \
-  --exp-dir az/data/smoke_cpu --runs C --seeds 1 --smoke --cpu \
-  --d-model 32 --blocks 1 --heads 4 --workers 2 --games 4 \
+  --exp-dir az/data/exp_tsume --runs tsume --seeds 1 --dry-run
+
+# Session 1 8-row table (still available unchanged)
+~/venv/bin/python az/experiment.py \
+  --exp-dir az/data/exp_s1 --runs all --seeds 1 --dry-run
+```
+
+### 5.5 Small CPU-friendly smoke example (single run or all 6 Session 2 runs)
+
+```sh
+# Single run (D) on CPU
+~/venv/bin/python az/experiment.py \
+  --exp-dir az/data/smoke_cpu_d --runs D --seeds 1 --smoke --cpu \
+  --d-model 32 --blocks 2 --heads 4 --workers 2 --games 4 \
   --sims 8 --batch 4 --train-steps 4 --train-batch 8 --iterations 2 \
-  --ply-cap 40 --game-plies 16 --archive-safe-games 80 --archive-attack-games 20
+  --ply-cap 80 --game-plies 24 --skip-plies 0 \
+  --archive-safe-games 100 --archive-attack-games 24 --archive-d-max 32 \
+  --puzzle-constructed-families 24 --puzzle-constructed-reps 6 \
+  --puzzle-max-len 5 --puzzle-nodes 25000 --puzzle-complete-nodes 15000 \
+  --pretrain-steps 20 --pretrain-batch 16 --pretrain-warmup-steps 4
 
-# All 8 table runs (omit --cpu on GPU)
+# All 6 Session 2 runs (A, B, C, D, D-visited, D-initial) on CPU (omit --cpu on GPU)
 ~/venv/bin/python az/experiment.py \
-  --exp-dir az/data/smoke_all --runs all --seeds 1 --smoke \
-  --d-model 64 --blocks 2 --heads 4 --workers 4 --games 4 \
-  --sims 16 --batch 4 --train-steps 4 --train-batch 8 --iterations 2 \
-  --ply-cap 120 --game-plies 32 --archive-safe-games 200 --archive-attack-games 40 \
-  --archive-d-max 64
+  --exp-dir az/data/tsume_anchor_smoke --runs tsume --seeds 1 --smoke --cpu \
+  --d-model 32 --blocks 2 --heads 4 --workers 2 --games 4 \
+  --sims 8 --batch 4 --train-steps 4 --train-batch 8 --iterations 2 \
+  --ply-cap 80 --game-plies 24 --skip-plies 0 \
+  --archive-safe-games 100 --archive-attack-games 24 --archive-d-max 32 \
+  --puzzle-constructed-families 24 --puzzle-constructed-reps 6 \
+  --puzzle-max-len 5 --puzzle-nodes 25000 --puzzle-complete-nodes 15000 \
+  --pretrain-steps 20 --pretrain-batch 16 --pretrain-warmup-steps 4 \
+  --start-d0 4 --start-d-max 16 --start-ramp-iters 4
+
+# Evaluate & summarize the smoke run
+~/venv/bin/python az/measure_experiment.py \
+  --exp-dir az/data/tsume_anchor_smoke --eval-games 4 --eval-sims 8 --eval-batch 4 \
+  --eval-mate-nodes 200 --eval-probe-depth 2 --eval-probe-nodes 200 \
+  --heldout-start-pairs 2 --heldout-game-plies 16 --eval-ckpts last --cpu
 ```
 
-### 5.5 Resuming a run
+### 5.6 Resuming a run
 
 Pass the exact same pinned settings plus `--resume` and `--iterations K`.
-Incompatible resumes (different target, start mode, archive ID, architecture,
-caps, weights, etc.) are rejected before launching.
+Incompatible resumes (different target, start mode, archive ID, puzzle dataset
+ID, pretrained checkpoint hash, anchor fraction/weights, architecture, caps,
+etc.) are rejected before launching.
 
 ```sh
 ~/venv/bin/python az/experiment.py \
-  --exp-dir az/data/smoke_all --runs C --seeds 1 --smoke --resume --iterations 2 \
-  --d-model 64 --blocks 2 --heads 4 --workers 4 --games 4 \
-  --sims 16 --batch 4 --train-steps 4 --train-batch 8 \
-  --ply-cap 120 --game-plies 32 --archive-safe-games 200 --archive-attack-games 40 \
-  --archive-d-max 64
+  --exp-dir az/data/tsume_anchor_smoke --runs D --seeds 1 --smoke --cpu --resume --iterations 2 \
+  --d-model 32 --blocks 2 --heads 4 --workers 2 --games 4 \
+  --sims 8 --batch 4 --train-steps 4 --train-batch 8 \
+  --ply-cap 80 --game-plies 24 --skip-plies 0 \
+  --archive-safe-games 100 --archive-attack-games 24 --archive-d-max 32 \
+  --puzzle-constructed-families 24 --puzzle-constructed-reps 6 \
+  --puzzle-max-len 5 --puzzle-nodes 25000 --puzzle-complete-nodes 15000 \
+  --pretrain-steps 20 --pretrain-batch 16 --pretrain-warmup-steps 4 \
+  --start-d0 4 --start-d-max 16 --start-ramp-iters 4
 ```
 
-### 5.6 Full configurable GPU experiment (staged order)
+### 5.7 Full configurable GPU experiment (recommended staged order)
 
 ```sh
-# 1. Build shared safe + attack archive once
-~/venv/bin/python az/make_start_archive.py \
-  --out az/data/exp_v1/archive --seed 1 --sources safe,attack \
-  --safe-games 2000 --attack-games 400 --safe-max-plies 1500 \
-  --attack-d-max 2 --d-max 256 --verify-after
+# 1. Build base archive, verified puzzles, and extended schema-v3 archive (see 5.2 above)
 
-# 2. First wave: A, C, and A-initial on seed 1
+# 2. First wave: D and A on seed 1 (check whether the backward wave moves in D)
 ~/venv/bin/python az/experiment.py \
-  --exp-dir az/data/exp_v1 --start-archive az/data/exp_v1/archive \
-  --runs A C A-initial --seeds 1 \
+  --exp-dir az/data/exp_tsume \
+  --start-archive az/data/exp_tsume/archive \
+  --puzzle-dataset az/data/exp_tsume/puzzles \
+  --runs D A --seeds 1 \
   --d-model 256 --blocks 6 --heads 8 \
   --workers 8 --games 8 --sims 128 --batch 16 \
   --train-steps 100 --train-batch 256 --max-positions 500000 \
+  --pretrain-steps 500 --pretrain-batch 256 --pretrain-lr 1e-3 \
+  --anchor-puzzle-fraction 0.05 --anchor-policy-weight 1.0 --anchor-value-weight 0.25 \
   --iterations 50 --ply-cap 1500 --game-plies 256 \
   --start-d0 8 --start-d-max 256 --start-ramp-iters 50 --init-start-prob 0.1 \
-  --start-source-weights safe=0.6,attack=0.1,selfplay=0.3,uniform=0.0
+  --start-source-weights safe=0.5,attack=0.1,selfplay=0.25,puzzle=0.1,near_miss=0.05,uniform=0.0
 
-# 3. Evaluate & inspect decisive rate by distance and the primary safe probe
+# 3. Evaluate wave 1 and inspect safe_probe.csv + puzzle_metrics.csv
 ~/venv/bin/python az/measure_experiment.py \
-  --exp-dir az/data/exp_v1 --eval-games 20 --eval-sims 128 --eval-batch 16 \
-  --eval-mate-nodes 5000 --eval-probe-depth 3 --eval-probe-nodes 2000
+  --exp-dir az/data/exp_tsume --eval-games 20 --eval-sims 128 --eval-batch 16 \
+  --eval-mate-nodes 5000 --eval-probe-depth 3 --eval-probe-nodes 2000 \
+  --heldout-start-pairs 8 --heldout-game-plies 256
 
-# 4. Remaining table runs, sensitivity runs (C-h64, C-network), and extra seeds
+# 4. Only if the wave moves in D: launch B, C, D-visited, D-initial (and extra seeds)
 ~/venv/bin/python az/experiment.py \
-  --exp-dir az/data/exp_v1 --start-archive az/data/exp_v1/archive \
-  --runs A-visited C-visited C-initial R-solver R-legacy --seeds 1 \
+  --exp-dir az/data/exp_tsume \
+  --start-archive az/data/exp_tsume/archive \
+  --puzzle-dataset az/data/exp_tsume/puzzles \
+  --runs B C D-visited D-initial --seeds 1 \
   --d-model 256 --blocks 6 --heads 8 \
   --workers 8 --games 8 --sims 128 --batch 16 \
   --train-steps 100 --train-batch 256 --max-positions 500000 \
+  --pretrain-steps 500 --pretrain-batch 256 --pretrain-lr 1e-3 \
+  --anchor-puzzle-fraction 0.05 --anchor-policy-weight 1.0 --anchor-value-weight 0.25 \
   --iterations 50 --ply-cap 1500 --game-plies 256 \
-  --start-d0 8 --start-d-max 256 --start-ramp-iters 50 --init-start-prob 0.1
-
-~/venv/bin/python az/experiment.py \
-  --exp-dir az/data/exp_v1 --start-archive az/data/exp_v1/archive \
-  --runs C-h64 C-network --seeds 1 \
-  --d-model 256 --blocks 6 --heads 8 \
-  --workers 8 --games 8 --sims 128 --batch 16 \
-  --train-steps 100 --train-batch 256 --max-positions 500000 \
-  --iterations 50 --ply-cap 1500 --game-plies 256 \
-  --start-d0 8 --start-d-max 256 --start-ramp-iters 50 --init-start-prob 0.1
+  --start-d0 8 --start-d-max 256 --start-ramp-iters 50 --init-start-prob 0.1 \
+  --start-source-weights safe=0.5,attack=0.1,selfplay=0.25,puzzle=0.1,near_miss=0.05,uniform=0.0
 ```
 
-### 5.7 Outputs produced by `az/measure_experiment.py`
+### 5.8 Outputs produced by `az/measure_experiment.py`
 
 Under `<exp-dir>/summary/`:
 
 - `summary.json` — full structured report (experiment metadata, separate archive
-  generation time, primary `safe_probe` + `eval_probe`, per-seed accounting,
-  aggregate mean/std/SEM, paired differences, self-play stats, strength matches)
-- `runs_per_seed.csv` — per-seed accounting (games, plies, updates, elapsed time,
-  W/D/L, truncation rate, decisive games/hour)
+  and puzzle generation times, frozen opponent weight hash, primary `safe_probe`
+  + `eval_probe`, raw-net puzzle metrics, per-seed accounting with pretraining
+  cost charged to every pretrained run, aggregate mean/std/SEM, paired
+  differences including `(D - C) - (B - A)`, self-play stats, vs-random and
+  held-out-start strength matches)
+- `runs_per_seed.csv` — per-seed accounting (games, plies, self-play +
+  pretraining updates and elapsed time, W/D/L, truncation rate, decisive
+  games/hour, archive/puzzle/weight hashes)
 - `selfplay_by_iter.csv` — per-iteration decisive rate, ply-1 and $\le 3$-ply
   shares, truncation rate, mean/median plies, start-STM win split, frontier `D`
 - `selfplay_by_source_distance.csv` — per-run breakdown by `(start_mode, source, distance)`
-- `selfplay_pooled_by_source_distance.csv` — pooled breakdown across runs with
-  `decided_ply1_rate`, `decided_le3_rate`, `mean`/`median` plies, and `start_stm_wins`/`start_opp_wins`
+- `selfplay_pooled_by_source_distance.csv` — pooled breakdown across runs
 - `safe_probe.csv` — primary held-out `safe`-mate distance probe (per distance and `all`, including iter 0)
 - `eval_probe.csv` — second distance probe from pooled decisive evaluation games
+- `puzzle_metrics.csv` — raw-network (no search) held-out puzzle WDL loss,
+  policy top-1, policy mass, masked share, and near-miss `mean P(win)` at every
+  checkpoint including iteration 0
 - `uniform_probe.csv` — legacy uniform probe (written only with `--include-uniform-probe`)
-- `strength.csv` — paired-color vs-random win rate, score `(W + 0.5 D)/N`, cap rate,
-  mean plies for `solver=off` (primary) and `solver=on`
-- `paired_differences.csv` — paired deltas between start modes under each value
-  target and between value targets under each start mode
+- `strength.csv` — paired-color vs-random win rate, score, cap rate, mean plies
+  for `solver=off` (primary) and `solver=on`
+- `heldout_strength.csv` — paired-color matches from fixed held-out middlegame
+  and endgame starts against one frozen opponent (default: seed-0 pretrained
+  base model) for `solver=off` (primary) and `solver=on`
+- `paired_differences.csv` — paired deltas (`B - A`, `D - C`, `C - A`, `D - B`,
+  2×2 interaction `(D - C) - (B - A)`, `D - D-visited`, `D - D-initial`, plus
+  Session 1 comparisons) with multi-seed std/SEM when available
 
 ---
 
-## 6. Smoke Run Pipeline Check (Session 1b `safe` + `attack` Archive)
+## 6. Smoke Run Pipeline Check (Session 2 Tsume Pretraining & Puzzle Anchor)
+
+> **Pipeline check only:** The numbers below come from a small 2-iteration CPU
+> smoke run (`32 × 2 × 4` net, 8 sims, 16 games/run, 8 self-play updates, 20
+> pretraining updates, `--ply-cap 80`, `--game-plies 24`, `D0=4`, `D_max=16`,
+> `ramp=4`, seed 1, `az/data/tsume_anchor_smoke`). Treat them strictly as
+> end-to-end pipeline verification, not scientific comparisons.
+
+### Verified puzzle dataset, extended archive, and pretraining
+
+- **Puzzle dataset** (`dataset_id=46ebaf683a80eb1c...`, 8.26 s): 73 verified
+  supervised puzzles (58 train / 9 val / 6 eval; both `natural_safe` and
+  `constructed`, wins and losses, 73 PVs replayed & 145 solution moves verified
+  via `./daishogi batch`, zero split leakage) + 29 near-miss positions.
+- **Extended schema-v3 archive** (`archive_id=b1e4e0a9271dc152...`, 2.55 s):
+  34 games (`safe` + `attack`, 10 safe `d=1..3` proofs verified) + 48 standalone
+  train-split starts (28 `puzzle` + 20 `near_miss` at `d=16`), 416 total entries
+  verified OK.
+- **Pretraining** (seed 1, `base=64e369eac96f...` → `pretrained=d7a02b43f800...`,
+  20 steps, `batch=16`, `pw=1.0`, `vw=0.25`, 3.79 s):
+  - Held-out `val` before: `wdl_loss=1.0164`, `policy_top1=0.0%`,
+    `policy_mass=2.01%`, `near_miss_mean_p_win=0.3836`.
+  - Held-out `val` after: `wdl_loss=0.5419`, `policy_top1=28.6%` (`66.7%`
+    constructed, `100%` at `d=1`), `policy_mass=3.71%`,
+    `near_miss_mean_p_win=0.7211`.
+
+### Per-run summary (smoke, seed 1, 16 games / 8 self-play updates each)
+
+`A` and `C` started from `base.pt` (`64e369eac96f...`) with `puzzle_fraction=0.0`;
+`B`, `D`, `D-visited`, and `D-initial` all loaded the identical `pretrained.pt`
+(`d7a02b43f800...`) with `puzzle_fraction=0.05` (`pw=1.0, vw=0.25`) and were
+each charged the 20 pretraining updates / 3.79 s. All 6 runs passed weight-hash
+audits, produced finite losses, updated weights, and completed `safe_probe`,
+`eval_probe`, `puzzle_metrics`, vs-random strength, and held-out-start strength
+against frozen `seed_1_pretrained` (`d7a02b43f800...`).
+
+| Run | Init | Anchor | Target | Starts | Decisive | Total updates | Total time (s) | Val puzzle WDL loss (iter 2) | Near-miss P(win) (iter 2) |
+| --- | --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `A` | random | 0% | `outcome` | `backward` | 11/16 (68.8%) | 8 | 41.1 | 0.9911 | 0.3939 |
+| `B` | tsume | 5% | `outcome` | `backward` | 12/16 (75.0%) | 28 | 31.2 | 0.5423 | 0.7201 |
+| `C` | random | 0% | `td-lambda` | `backward` | 11/16 (68.8%) | 8 | 39.3 | 0.9857 | 0.3926 |
+| `D` | tsume | 5% | `td-lambda` | `backward` | 12/16 (75.0%) | 28 | 29.8 | 0.5472 | 0.7061 |
+| `D-visited` | tsume | 5% | `td-lambda` | `visited` | 0/16 (0.0%) | 28 | 67.0 | 0.5474 | 0.7056 |
+| `D-initial` | tsume | 5% | `td-lambda` | `initial` | 0/16 (0.0%) | 28 | 64.4 | 0.5473 | 0.7060 |
+
+---
+
+## 7. Prior Smoke Run Reference (Session 1b `safe` + `attack` Archive)
 
 > **Pipeline check only:** The numbers below come from a small 2-iteration smoke
 > run (`64 × 2 × 4` net, 16 sims, 32 games/run, 8 training updates, `--ply-cap 120`,

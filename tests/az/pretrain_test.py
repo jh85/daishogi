@@ -113,6 +113,7 @@ class PretrainTest(unittest.TestCase):
                 if blk["n_policy_unmasked"] > 0:
                     self.assertIsNotNone(blk["policy_top1"])
                     self.assertIsNotNone(blk["policy_mass"])
+                    self.assertGreater(blk["policy_mass"], 0.0)
                 if blk["near_miss_n"] > 0:
                     self.assertGreaterEqual(blk["near_miss_mean_p_win"], 0.0)
                     self.assertLessEqual(blk["near_miss_mean_p_win"], 1.0)
