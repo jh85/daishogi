@@ -818,6 +818,20 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
     if not discovered_runs:
         raise RuntimeError(f"no completed runs found under {runs_root}")
 
+    # Guard (Section 3): refuse to compare runs trained on different start
+    # archives unless explicitly overridden via --allow-mixed-archive-ids.
+    archive_ids_by_run: Dict[str, List[str]] = defaultdict(list)
+    for rname, seed, _, rm in discovered_runs:
+        aid = str(rm.get("resolved", {}).get("archive_id", "") or "")
+        if aid:
+            archive_ids_by_run[aid].append(f"{rname}(seed={seed})")
+    if len(archive_ids_by_run) > 1 and not getattr(a, "allow_mixed_archive_ids", False):
+        detail = "; ".join(f"{aid[:16]}: {', '.join(rlist)}" for aid, rlist in sorted(archive_ids_by_run.items()))
+        raise RuntimeError(
+            f"Refusing to compare runs built on different start archives ({detail}). "
+            f"Rerun A and C on the extended archive or pass --allow-mixed-archive-ids to override."
+        )
+
     # Determine shared ply_cap and promotion from first run manifest.
     first_res = discovered_runs[0][3]["resolved"]
     ply_cap = int(first_res["ply_cap"])
@@ -1280,6 +1294,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="cap held-out games in probe (0 = all val games)")
     ap.add_argument("--include-uniform-probe", action="store_true",
                     help="also build and report the legacy uniform random-game probe")
+    ap.add_argument("--allow-mixed-archive-ids", action="store_true",
+                    help="allow comparing runs trained with different start archive_ids")
     ap.add_argument("--cpu", action="store_true", help="force CPU for probes and eval server")
     ap.add_argument("--az", default=str(ROOT / "daishogi-az"))
     ap.add_argument("--gen", default=str(ROOT / "daishogi"))

@@ -93,6 +93,17 @@ DEFAULT_SOURCE_WEIGHTS: Dict[str, float] = {
     "selfplay": 0.3,
     "uniform": 0.0,
 }
+DEFAULT_EXTENDED_SOURCE_WEIGHTS_STR = (
+    "safe=0.5,attack=0.1,selfplay=0.25,puzzle=0.1,near_miss=0.05,uniform=0.0"
+)
+DEFAULT_EXTENDED_SOURCE_WEIGHTS: Dict[str, float] = {
+    "safe": 0.5,
+    "attack": 0.1,
+    "selfplay": 0.25,
+    "puzzle": 0.1,
+    "near_miss": 0.05,
+    "uniform": 0.0,
+}
 
 
 def parse_source_weights(spec: str) -> Dict[str, float]:
@@ -202,9 +213,14 @@ class StartArchive:
                 e = json.loads(line)
                 if e.get("split") != split:
                     continue
-                if "game_id" in e and e["game_id"] not in self.games:
-                    # Guard: never allow an entry whose game belongs to another split
-                    continue
+                if e.get("game_id") is not None:
+                    if e["game_id"] not in self.games:
+                        # Guard: never allow an entry whose game belongs to another split
+                        continue
+                else:
+                    # Standalone entry (e.g. constructed puzzle or near-miss): must have initial_sfen
+                    if not e.get("initial_sfen"):
+                        continue
                 src = e["source"]
                 dist = int(e["distance"])
                 self.by_source.setdefault(src, {}).setdefault(dist, []).append(e)

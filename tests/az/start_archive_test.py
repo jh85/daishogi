@@ -502,5 +502,136 @@ class RunLoopStartModesSmokeTest(unittest.TestCase):
             self.assertTrue(all(r["start_ply"] >= 1 for r in g1))
 
 
+class PuzzleStartArchiveTest(unittest.TestCase):
+    def test_extend_archive_with_puzzles_near_miss_and_worker_selfplay(self):
+        import make_puzzles as MP
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_arch = root / "base_arch"
+            base_man = MSA.build_archive(
+                base_arch, seed=5, sources=("safe", "attack"),
+                safe_games=40, attack_games=12, safe_max_plies=1500,
+                attack_d_max=2, d_max=32, val_fraction=0.25, workers=2,
+            )
+
+            pdir = root / "puzzles"
+            MP.build_verified_dataset(
+                pdir, seed=5, start_archive=str(base_arch),
+                natural_max_back=5, constructed_families=14, constructed_reps=4,
+                max_len=3, nodes=15000, complete_nodes=10000, workers=2,
+            )
+
+            # Collect held-out puzzle/near-miss IDs to assert zero leakage into starts
+            heldout_ids = set()
+            for sp in ("val", "eval"):
+                for l in (pdir / sp / "puzzles.jsonl").read_text().splitlines():
+                    if l.strip():
+                        heldout_ids.add(json.loads(l)["puzzle_id"])
+                for l in (pdir / "near_miss" / f"{sp}.jsonl").read_text().splitlines():
+                    if l.strip():
+                        heldout_ids.add(json.loads(l)["entry_id"])
+
+            ext_arch = root / "ext_arch"
+            ext_man = MSA.extend_archive_with_puzzles(
+                base_arch, pdir, ext_arch, near_miss_distance=16
+            )
+            self.assertEqual(ext_man["schema_version"], 3)
+            self.assertNotEqual(ext_man["archive_id"], base_man["archive_id"])
+            self.assertGreater(ext_man["by_source"]["puzzle"]["train_entries"], 0)
+            self.assertGreater(ext_man["by_source"]["near_miss"]["train_entries"], 0)
+            self.assertEqual(ext_man["by_source"]["puzzle"]["val_entries"], 0)
+            self.assertEqual(ext_man["by_source"]["near_miss"]["val_entries"], 0)
+
+            # Verify full archive (games, safe proofs, standalone puzzle & near-miss entries)
+            vres = MSA.verify_archive(ext_arch)
+            self.assertEqual(vres["schema_version"], 3)
+            self.assertGreater(vres["standalone_verified"], 0)
+
+            # Check no held-out puzzles or near-miss ever entered entries.jsonl,
+            # and no natural_safe puzzle was duplicated into `puzzle`.
+            for l in (ext_arch / "entries.jsonl").read_text().splitlines():
+                if not l.strip():
+                    continue
+                e = json.loads(l)
+                if e["source"] == "puzzle":
+                    self.assertEqual(e["split"], "train")
+                    self.assertEqual(e["origin_source"], "constructed")
+                    self.assertNotIn(e["puzzle_id"], heldout_ids)
+                elif e["source"] == "near_miss":
+                    self.assertEqual(e["split"], "train")
+                    self.assertEqual(e["distance"], 16)
+                    self.assertNotIn(e["near_miss_id"], heldout_ids)
+
+            # Sample from StartArchive with puzzle + near_miss weights and play via daishogi-az
+            weights = SA.parse_source_weights("puzzle=0.5,near_miss=0.5")
+            arc = SA.StartArchive(source_weights=weights, d_max=32)
+            arc.load_dir(ext_arch, split="train")
+            rng = np.random.default_rng(11)
+            # At frontier D=8, near_miss (d=16) is inactive; only puzzle is sampled.
+            specs_d8 = [arc.sample(8, rng, game_plies=8) for _ in range(10)]
+            self.assertTrue(all(s.source == "puzzle" for s in specs_d8))
+            # At frontier D=20, both puzzle and near_miss are active!
+            specs_d20 = [arc.sample(20, rng, game_plies=8) for _ in range(40)]
+            seen_src = {s.source for s in specs_d20}
+            self.assertEqual(seen_src, {"puzzle", "near_miss"})
+
+            # Run daishogi-az on one sampled puzzle start and one sampled near_miss start
+            pz_spec = next(s for s in specs_d20 if s.source == "puzzle")
+            nm_spec = next(s for s in specs_d20 if s.source == "near_miss")
+            for tag, spec in (("pz", pz_spec), ("nm", nm_spec)):
+                out_d = root / f"sp_{tag}"
+                script = (
+                    f"{spec.position_command()}\n"
+                    f"selfplay --games 1 --sims 4 --batch 2 --seed 42 --out {out_d} "
+                    f"--mate-nodes 0 --probe-depth 0 {spec.selfplay_start_flags()} --eval random\n"
+                    "quit\n"
+                )
+                proc = subprocess.run(
+                    [str(ROOT / "daishogi-az")], input=script,
+                    capture_output=True, text=True, check=True,
+                )
+                gfiles = list(out_d.glob("game_*.json"))
+                self.assertEqual(len(gfiles), 1, proc.stdout + proc.stderr)
+                rec = json.loads(gfiles[0].read_text())
+                self.assertEqual(rec["start"]["source"], spec.source)
+                self.assertEqual(rec["start"]["distance"], spec.distance)
+                self.assertEqual(rec["start_ply"], spec.start_ply)
+
+    def test_measure_refuses_mixed_archive_ids_unless_overridden(self):
+        import argparse
+        import measure_experiment as ME
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exp = Path(tmp) / "exp"
+            exp.mkdir(parents=True)
+            (exp / "experiment_manifest.json").write_text(json.dumps({"exp_dir": str(exp)}))
+            for rname, aid in (("A", "aaa111"), ("B", "bbb222")):
+                rdir = exp / "runs" / rname / "seed_1"
+                rdir.mkdir(parents=True)
+                (rdir / "run_manifest.json").write_text(json.dumps({
+                    "status": "completed",
+                    "resolved": {
+                        "run_name": rname, "seed": 1, "ply_cap": 60, "promotion": "",
+                        "archive_id": aid, "value_factor": "outcome", "start_factor": "backward",
+                        "value_target": "outcome", "start_mode": "backward", "mate_nodes": 0,
+                    },
+                }))
+            args = argparse.Namespace(
+                exp_dir=str(exp), runs=[], skip_strength=True, skip_solver_on=True,
+                include_uniform_probe=False, allow_mixed_archive_ids=False,
+                probe_max_games=0, cpu=True, gen=str(ROOT / "daishogi"),
+                az=str(ROOT / "daishogi-az"), python=sys.executable,
+                eval_games=2, eval_sims=4, eval_batch=2, eval_seed=1, eval_workers=1,
+                eval_ckpts="last", eval_mate_nodes=0, eval_probe_depth=0, eval_probe_nodes=100,
+                force_eval=False,
+            )
+            with self.assertRaisesRegex(RuntimeError, "different start archives"):
+                ME.measure_and_summarize(args)
+            args.allow_mixed_archive_ids = True
+            summary = ME.measure_and_summarize(args)
+            self.assertEqual(len(summary["per_seed_runs"]), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

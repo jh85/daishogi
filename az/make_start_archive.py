@@ -40,6 +40,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from start_archive import (  # noqa: E402
+    DEFAULT_EXTENDED_SOURCE_WEIGHTS_STR,
     DEFAULT_SOURCE_WEIGHTS_STR,
     compute_archive_id,
     load_archive_games,
@@ -276,15 +277,23 @@ def build_archive(
     attack_max_plies: Optional[int] = None,
     uniform_max_plies: Optional[int] = None,
     attack_d_max: int = 2,
-    source_weights: str = DEFAULT_SOURCE_WEIGHTS_STR,
+    source_weights: Optional[str] = None,
     workers: int = 0,
+    puzzle_dataset: Optional[str] = None,
+    near_miss_distance: int = 16,
 ) -> dict:
     selected = parse_sources_arg(sources)
     if d_max <= 0 or attack_d_max <= 0:
         raise ValueError("--d-max and --attack-d-max must be positive")
+    if near_miss_distance <= 0:
+        raise ValueError("--near-miss-distance must be positive")
     if not (0.0 <= val_fraction < 1.0):
         raise ValueError("--val-fraction must be in [0, 1)")
-    parsed_weights = parse_source_weights(source_weights)
+    effective_weights_str = (
+        source_weights if source_weights is not None
+        else (DEFAULT_EXTENDED_SOURCE_WEIGHTS_STR if puzzle_dataset else DEFAULT_SOURCE_WEIGHTS_STR)
+    )
+    parsed_weights = parse_source_weights(effective_weights_str)
     n_workers = int(workers) if workers and workers > 0 else min(8, os.cpu_count() or 1)
 
     # Resolve per-policy game counts and ply limits.
@@ -424,29 +433,164 @@ def build_archive(
             },
         }
 
+    puzzle_dataset_id = ""
+    synthetic_history_assumption = ""
+    all_sources = list(selected)
+    if puzzle_dataset:
+        pdir = Path(puzzle_dataset)
+        pman = json.loads((pdir / "manifest.json").read_text())
+        puzzle_dataset_id = str(pman.get("dataset_id", ""))
+        synthetic_history_assumption = str(pman.get("synthetic_history_assumption", ""))
+        # Verify rule compatibility between archive and puzzle dataset.
+        eff_pr = promotion or "chu"
+        eff_cs = counter_strike or "all"
+        if pman.get("promotion") and pman["promotion"] != eff_pr:
+            raise ValueError(
+                f"promotion mismatch: archive {eff_pr!r} vs puzzle dataset {pman['promotion']!r}"
+            )
+        if pman.get("counter_strike") and pman["counter_strike"] != eff_cs:
+            raise ValueError(
+                f"counter-strike mismatch: archive {eff_cs!r} vs puzzle dataset {pman['counter_strike']!r}"
+            )
+
+        # 1. Proven puzzle positions from CONSTRUCTED setups (train split ONLY!).
+        #    Natural mates from safe-random games are already in the archive as
+        #    `safe` starts, so we strictly exclude `natural_safe` here.
+        train_pz_path = pdir / "train" / "puzzles.jsonl"
+        pz_train_e = 0
+        pz_skipped_natural = 0
+        pz_depths: List[int] = []
+        if train_pz_path.exists():
+            for line in train_pz_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                r = json.loads(line)
+                if r.get("split") != "train":
+                    raise RuntimeError(f"non-train puzzle {r.get('puzzle_id')} in train/puzzles.jsonl")
+                if r.get("source") != "constructed":
+                    pz_skipped_natural += 1
+                    continue
+                dist_p = int(r["plies"])
+                if dist_p < 1:
+                    continue
+                entry = {
+                    "entry_id": f"pzstart_{r['puzzle_id']}",
+                    "puzzle_id": r["puzzle_id"],
+                    "source": "puzzle",
+                    "origin_source": r["source"],
+                    "synthetic": bool(r.get("synthetic", True)),
+                    "outcome": r["outcome"],
+                    "distance": dist_p,
+                    "initial_sfen": r.get("root_sfen") or r["sfen"],
+                    "prefix_moves": list(r.get("prefix_moves") or []),
+                    "ply": int(r["ply"]),
+                    "stm": int(r["stm"]),
+                    "split": "train",
+                }
+                entries_lines.append(json.dumps(entry, separators=(",", ":"), sort_keys=True))
+                pz_train_e += 1
+                tot_train_entries += 1
+                pz_depths.append(dist_p)
+        all_sources.append("puzzle")
+        per_source_report["puzzle"] = {
+            "puzzle_dataset_id": puzzle_dataset_id,
+            "train_entries": pz_train_e,
+            "val_entries": 0,
+            "skipped_non_constructed": pz_skipped_natural,
+            "distances": {
+                "min": min(pz_depths) if pz_depths else 0,
+                "median": float(np.median(pz_depths)) if pz_depths else 0.0,
+                "max": max(pz_depths) if pz_depths else 0,
+            },
+        }
+
+        # 2. Near-miss positions (train split ONLY!), with nominal distance (default 16).
+        #    Exclude `natural_safe` if `safe` is already in archive sources so safe-game
+        #    positions are not double-counted.
+        existing_gids = {json.loads(gl)["game_id"] for gl in games_lines}
+        train_nm_path = pdir / "near_miss" / "train.jsonl"
+        nm_train_e = 0
+        nm_skipped_dup = 0
+        if train_nm_path.exists():
+            for line in train_nm_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                r = json.loads(line)
+                if r.get("split") != "train":
+                    raise RuntimeError(f"non-train near-miss {r.get('entry_id')} in near_miss/train.jsonl")
+                if r.get("source") == "natural_safe" and "safe" in selected:
+                    nm_skipped_dup += 1
+                    continue
+                if r.get("game_id") and r["game_id"] in existing_gids:
+                    nm_skipped_dup += 1
+                    continue
+                entry = {
+                    "entry_id": f"nmstart_{r['entry_id']}",
+                    "near_miss_id": r["entry_id"],
+                    "source": "near_miss",
+                    "origin_source": r.get("source", "constructed"),
+                    "synthetic": bool(r.get("synthetic", True)),
+                    "distance": int(near_miss_distance),
+                    "initial_sfen": r.get("root_sfen") or r["sfen"],
+                    "prefix_moves": list(r.get("prefix_moves") or []),
+                    "ply": int(r["ply"]),
+                    "stm": int(r["stm"]),
+                    "split": "train",
+                }
+                entries_lines.append(json.dumps(entry, separators=(",", ":"), sort_keys=True))
+                nm_train_e += 1
+                tot_train_entries += 1
+        all_sources.append("near_miss")
+        per_source_report["near_miss"] = {
+            "puzzle_dataset_id": puzzle_dataset_id,
+            "nominal_distance": int(near_miss_distance),
+            "train_entries": nm_train_e,
+            "val_entries": 0,
+            "skipped_duplicate_safe": nm_skipped_dup,
+        }
+
     games_bytes = ("\n".join(games_lines) + "\n").encode("utf-8")
     entries_bytes = ("\n".join(entries_lines) + "\n").encode("utf-8")
 
     # Deterministic settings hashed into archive_id (excludes wall-clock timing).
-    settings = {
-        "schema_version": 2,
-        "seed": int(seed),
-        "sources": selected,
-        "policy_seeds": policy_seeds,
-        "games_requested_by_source": games_by_source,
-        "max_plies_by_source": max_plies_by_source,
-        "d_max": int(d_max),
-        "attack_d_max": int(attack_d_max),
-        "default_source_weights": parsed_weights,
-        "val_fraction": float(val_fraction),
-        "promotion": promotion or "default",
-        "counter_strike": counter_strike or "default",
-    }
+    if puzzle_dataset:
+        settings = {
+            "schema_version": 3,
+            "seed": int(seed),
+            "sources": all_sources,
+            "policy_seeds": policy_seeds,
+            "games_requested_by_source": games_by_source,
+            "max_plies_by_source": max_plies_by_source,
+            "d_max": int(d_max),
+            "attack_d_max": int(attack_d_max),
+            "default_source_weights": parsed_weights,
+            "val_fraction": float(val_fraction),
+            "promotion": promotion or "default",
+            "counter_strike": counter_strike or "default",
+            "puzzle_dataset_id": puzzle_dataset_id,
+            "near_miss_distance": int(near_miss_distance),
+        }
+    else:
+        settings = {
+            "schema_version": 2,
+            "seed": int(seed),
+            "sources": selected,
+            "policy_seeds": policy_seeds,
+            "games_requested_by_source": games_by_source,
+            "max_plies_by_source": max_plies_by_source,
+            "d_max": int(d_max),
+            "attack_d_max": int(attack_d_max),
+            "default_source_weights": parsed_weights,
+            "val_fraction": float(val_fraction),
+            "promotion": promotion or "default",
+            "counter_strike": counter_strike or "default",
+        }
     archive_id = compute_archive_id(settings, games_bytes, entries_bytes)
 
     manifest = {
         "archive_id": archive_id,
         **settings,
+        **({"synthetic_history_assumption": synthetic_history_assumption} if puzzle_dataset else {}),
         "counts": {
             "decisive_games": tot_train_games + tot_val_games,
             "train_games": tot_train_games,
@@ -463,6 +607,177 @@ def build_archive(
         },
     }
 
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "games.jsonl").write_bytes(games_bytes)
+    (out / "entries.jsonl").write_bytes(entries_bytes)
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    return manifest
+
+
+def extend_archive_with_puzzles(
+    base_archive_dir,
+    puzzle_dataset_dir,
+    out_dir,
+    near_miss_distance: int = 16,
+    source_weights: Optional[str] = None,
+) -> dict:
+    """Create a schema-v3 extended archive from an existing schema-v2 archive
+    plus a verified puzzle dataset (constructed puzzles + near-miss train split).
+    Changing sources changes archive_id; the base archive is never modified."""
+    if near_miss_distance <= 0:
+        raise ValueError("--near-miss-distance must be positive")
+    bdir = Path(base_archive_dir)
+    pdir = Path(puzzle_dataset_dir)
+    bman = read_archive_manifest(bdir)
+    if int(bman.get("schema_version", 1)) != 2:
+        raise ValueError("extend_archive_with_puzzles requires a schema-v2 base archive")
+    pman = json.loads((pdir / "manifest.json").read_text())
+
+    b_pr = bman.get("promotion", "default")
+    b_cs = bman.get("counter_strike", "default")
+    eff_pr = "chu" if b_pr in ("", "default") else b_pr
+    eff_cs = "all" if b_cs in ("", "default") else b_cs
+    if pman.get("promotion") and pman["promotion"] != eff_pr:
+        raise ValueError(f"promotion mismatch: archive {eff_pr!r} vs puzzles {pman['promotion']!r}")
+    if pman.get("counter_strike") and pman["counter_strike"] != eff_cs:
+        raise ValueError(f"counter-strike mismatch: archive {eff_cs!r} vs puzzles {pman['counter_strike']!r}")
+
+    games_bytes = (bdir / "games.jsonl").read_bytes()
+    base_entries_text = (bdir / "entries.jsonl").read_text(encoding="utf-8")
+    entries_lines = [l for l in base_entries_text.splitlines() if l.strip()]
+    existing_gids = {json.loads(l)["game_id"] for l in games_bytes.decode("utf-8").splitlines() if l.strip()}
+    base_sources = list(bman["sources"])
+    parsed_weights = parse_source_weights(
+        source_weights if source_weights is not None else DEFAULT_EXTENDED_SOURCE_WEIGHTS_STR
+    )
+
+    puzzle_dataset_id = str(pman.get("dataset_id", ""))
+    per_source_report = dict(bman.get("by_source", {}))
+    tot_train_entries = int(bman["counts"]["train_entries"])
+    tot_val_entries = int(bman["counts"]["val_entries"])
+
+    # Proven constructed puzzles (train split ONLY!)
+    pz_train_e = pz_skipped_natural = 0
+    pz_depths: List[int] = []
+    train_pz_path = pdir / "train" / "puzzles.jsonl"
+    if train_pz_path.exists():
+        for line in train_pz_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            r = json.loads(line)
+            if r.get("split") != "train":
+                raise RuntimeError(f"non-train puzzle {r.get('puzzle_id')} in train/puzzles.jsonl")
+            if r.get("source") != "constructed":
+                pz_skipped_natural += 1
+                continue
+            dist_p = int(r["plies"])
+            if dist_p < 1:
+                continue
+            entry = {
+                "entry_id": f"pzstart_{r['puzzle_id']}",
+                "puzzle_id": r["puzzle_id"],
+                "source": "puzzle",
+                "origin_source": r["source"],
+                "synthetic": bool(r.get("synthetic", True)),
+                "outcome": r["outcome"],
+                "distance": dist_p,
+                "initial_sfen": r.get("root_sfen") or r["sfen"],
+                "prefix_moves": list(r.get("prefix_moves") or []),
+                "ply": int(r["ply"]),
+                "stm": int(r["stm"]),
+                "split": "train",
+            }
+            entries_lines.append(json.dumps(entry, separators=(",", ":"), sort_keys=True))
+            pz_train_e += 1
+            tot_train_entries += 1
+            pz_depths.append(dist_p)
+    per_source_report["puzzle"] = {
+        "puzzle_dataset_id": puzzle_dataset_id,
+        "train_entries": pz_train_e,
+        "val_entries": 0,
+        "skipped_non_constructed": pz_skipped_natural,
+        "distances": {
+            "min": min(pz_depths) if pz_depths else 0,
+            "median": float(np.median(pz_depths)) if pz_depths else 0.0,
+            "max": max(pz_depths) if pz_depths else 0,
+        },
+    }
+
+    # Near-miss positions (train split ONLY!)
+    nm_train_e = nm_skipped_dup = 0
+    train_nm_path = pdir / "near_miss" / "train.jsonl"
+    if train_nm_path.exists():
+        for line in train_nm_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            r = json.loads(line)
+            if r.get("split") != "train":
+                raise RuntimeError(f"non-train near-miss {r.get('entry_id')} in near_miss/train.jsonl")
+            if r.get("source") == "natural_safe" and "safe" in base_sources:
+                nm_skipped_dup += 1
+                continue
+            if r.get("game_id") and r["game_id"] in existing_gids:
+                nm_skipped_dup += 1
+                continue
+            entry = {
+                "entry_id": f"nmstart_{r['entry_id']}",
+                "near_miss_id": r["entry_id"],
+                "source": "near_miss",
+                "origin_source": r.get("source", "constructed"),
+                "synthetic": bool(r.get("synthetic", True)),
+                "distance": int(near_miss_distance),
+                "initial_sfen": r.get("root_sfen") or r["sfen"],
+                "prefix_moves": list(r.get("prefix_moves") or []),
+                "ply": int(r["ply"]),
+                "stm": int(r["stm"]),
+                "split": "train",
+            }
+            entries_lines.append(json.dumps(entry, separators=(",", ":"), sort_keys=True))
+            nm_train_e += 1
+            tot_train_entries += 1
+    per_source_report["near_miss"] = {
+        "puzzle_dataset_id": puzzle_dataset_id,
+        "nominal_distance": int(near_miss_distance),
+        "train_entries": nm_train_e,
+        "val_entries": 0,
+        "skipped_duplicate_safe": nm_skipped_dup,
+    }
+
+    entries_bytes = ("\n".join(entries_lines) + "\n").encode("utf-8")
+    all_sources = base_sources + ["puzzle", "near_miss"]
+    settings = {
+        "schema_version": 3,
+        "seed": int(bman["seed"]),
+        "sources": all_sources,
+        "policy_seeds": bman["policy_seeds"],
+        "games_requested_by_source": bman["games_requested_by_source"],
+        "max_plies_by_source": bman["max_plies_by_source"],
+        "d_max": int(bman["d_max"]),
+        "attack_d_max": int(bman["attack_d_max"]),
+        "default_source_weights": parsed_weights,
+        "val_fraction": float(bman["val_fraction"]),
+        "promotion": b_pr,
+        "counter_strike": b_cs,
+        "puzzle_dataset_id": puzzle_dataset_id,
+        "near_miss_distance": int(near_miss_distance),
+    }
+    archive_id = compute_archive_id(settings, games_bytes, entries_bytes)
+    manifest = {
+        "archive_id": archive_id,
+        **settings,
+        "base_archive_id": bman["archive_id"],
+        "synthetic_history_assumption": pman.get("synthetic_history_assumption", ""),
+        "counts": {
+            "decisive_games": int(bman["counts"]["decisive_games"]),
+            "train_games": int(bman["counts"]["train_games"]),
+            "val_games": int(bman["counts"]["val_games"]),
+            "train_entries": tot_train_entries,
+            "val_entries": tot_val_entries,
+        },
+        "by_source": per_source_report,
+        "lengths": bman["lengths"],
+    }
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     (out / "games.jsonl").write_bytes(games_bytes)
@@ -493,12 +808,20 @@ def verify_archive(archive_dir, gen_bin=GEN, max_replay_games: int = 0) -> dict:
             "schema_version", "seed", "games_requested", "d_max",
             "val_fraction", "promotion", "counter_strike", "max_plies", "sources",
         )
+    elif schema_v == 2:
+        keys = (
+            "schema_version", "seed", "sources", "policy_seeds",
+            "games_requested_by_source", "max_plies_by_source",
+            "d_max", "attack_d_max", "default_source_weights",
+            "val_fraction", "promotion", "counter_strike",
+        )
     else:
         keys = (
             "schema_version", "seed", "sources", "policy_seeds",
             "games_requested_by_source", "max_plies_by_source",
             "d_max", "attack_d_max", "default_source_weights",
             "val_fraction", "promotion", "counter_strike",
+            "puzzle_dataset_id", "near_miss_distance",
         )
     settings = {k: manifest[k] for k in keys}
     expected_id = compute_archive_id(settings, games_bytes, entries_bytes)
@@ -515,23 +838,42 @@ def verify_archive(archive_dir, gen_bin=GEN, max_replay_games: int = 0) -> dict:
         raise RuntimeError(f"train/val game overlap: {train_ids & val_ids}")
 
     entry_count = 0
+    standalone_entries: List[dict] = []
     with open(d / "entries.jsonl", "r", encoding="utf-8") as f:
         for line in f:
             if not line.strip():
                 continue
             e = json.loads(line)
-            g = by_id.get(e["game_id"])
-            if g is None:
-                raise RuntimeError(f"entry {e['entry_id']} references unknown game {e['game_id']}")
-            if e["split"] != g["split"]:
-                raise RuntimeError(f"entry {e['entry_id']} split mismatch with game {g['game_id']}")
-            if e["ply"] + e["distance"] != g["length"]:
-                raise RuntimeError(f"entry {e['entry_id']} ply+distance != game length")
-            if e["source"] == "attack" and schema_v >= 2:
-                if e["distance"] > int(manifest["attack_d_max"]):
+            if e["source"] in ("puzzle", "near_miss"):
+                if e.get("split") != "train":
                     raise RuntimeError(
-                        f"attack entry {e['entry_id']} exceeds attack_d_max {manifest['attack_d_max']}"
+                        f"held-out {e['source']} entry {e['entry_id']} must never appear in start archive"
                     )
+                if e["source"] == "puzzle" and e.get("origin_source") == "natural_safe":
+                    raise RuntimeError(
+                        f"natural_safe puzzle {e['entry_id']} must not be duplicated into puzzle source"
+                    )
+                if e["source"] == "near_miss" and schema_v >= 3:
+                    if int(e["distance"]) != int(manifest["near_miss_distance"]):
+                        raise RuntimeError(
+                            f"near_miss entry {e['entry_id']} distance {e['distance']} != {manifest['near_miss_distance']}"
+                        )
+                if not e.get("initial_sfen"):
+                    raise RuntimeError(f"standalone entry {e['entry_id']} missing initial_sfen")
+                standalone_entries.append(e)
+            else:
+                g = by_id.get(e["game_id"])
+                if g is None:
+                    raise RuntimeError(f"entry {e['entry_id']} references unknown game {e['game_id']}")
+                if e["split"] != g["split"]:
+                    raise RuntimeError(f"entry {e['entry_id']} split mismatch with game {g['game_id']}")
+                if e["ply"] + e["distance"] != g["length"]:
+                    raise RuntimeError(f"entry {e['entry_id']} ply+distance != game length")
+                if e["source"] == "attack" and schema_v >= 2:
+                    if e["distance"] > int(manifest["attack_d_max"]):
+                        raise RuntimeError(
+                            f"attack entry {e['entry_id']} exceeds attack_d_max {manifest['attack_d_max']}"
+                        )
             entry_count += 1
 
     cmd = [str(gen_bin)]
@@ -602,6 +944,20 @@ def verify_archive(archive_dir, gen_bin=GEN, max_replay_games: int = 0) -> dict:
                     raise RuntimeError(f"game {g['game_id']}: expected win {want_side} royals, got {st!r}")
                 if sf != f"sfen {g['final_sfen']}":
                     raise RuntimeError(f"game {g['game_id']}: final sfen mismatch")
+            standalone_verified = 0
+            for e in standalone_entries:
+                prefix = e.get("prefix_moves") or []
+                pos_cmd = f"position sfen {e['initial_sfen']}" + (
+                    " moves " + " ".join(prefix) if prefix else ""
+                )
+                proc.stdin.write(f"{pos_cmd}\nstatus\n")
+                proc.stdin.flush()
+                st = proc.stdout.readline().strip()
+                if st != "status ongoing":
+                    raise RuntimeError(
+                        f"standalone entry {e['entry_id']} is not ongoing/valid: {st!r}"
+                    )
+                standalone_verified += 1
             proc.stdin.write("quit\n")
             proc.stdin.flush()
             proc.wait(timeout=30)
@@ -614,6 +970,7 @@ def verify_archive(archive_dir, gen_bin=GEN, max_replay_games: int = 0) -> dict:
         "schema_version": schema_v,
         "games_verified": len(to_check),
         "safe_proofs_verified": proofs_verified,
+        "standalone_verified": standalone_verified,
         "entries_checked": entry_count,
         "train_games": len(train_ids),
         "val_games": len(val_ids),
@@ -645,8 +1002,14 @@ def main():
     ap.add_argument("--safe-max-plies", type=int, default=None)
     ap.add_argument("--attack-max-plies", type=int, default=None)
     ap.add_argument("--uniform-max-plies", type=int, default=None)
-    ap.add_argument("--source-weights", default=DEFAULT_SOURCE_WEIGHTS_STR,
+    ap.add_argument("--source-weights", default=None,
                     help="default source weights recorded in manifest and archive_id")
+    ap.add_argument("--base-archive", default="",
+                    help="existing schema-v2 archive dir to extend with --puzzle-dataset")
+    ap.add_argument("--puzzle-dataset", default="",
+                    help="verified puzzle dataset dir (adds train-split constructed puzzles & near-miss)")
+    ap.add_argument("--near-miss-distance", type=int, default=16,
+                    help="nominal backward distance assigned to near-miss starts (default 16)")
     ap.add_argument("--workers", type=int, default=0,
                     help="parallel workers for deterministic seed chunks (0 = auto up to 8)")
     ap.add_argument("--gen", default=str(GEN))
@@ -662,41 +1025,58 @@ def main():
         return 0
     if not a.out:
         ap.error("--out is required unless --verify is given")
-    manifest = build_archive(
-        a.out,
-        seed=a.seed,
-        games=a.games,
-        d_max=a.d_max,
-        val_fraction=a.val_fraction,
-        gen_bin=a.gen,
-        promotion=a.promotion,
-        counter_strike=a.counter_strike,
-        max_plies=a.max_plies,
-        sources=a.sources,
-        safe_games=a.safe_games,
-        attack_games=a.attack_games,
-        uniform_games=a.uniform_games,
-        safe_max_plies=a.safe_max_plies,
-        attack_max_plies=a.attack_max_plies,
-        uniform_max_plies=a.uniform_max_plies,
-        attack_d_max=a.attack_d_max,
-        source_weights=a.source_weights,
-        workers=a.workers,
-    )
+    if a.base_archive:
+        if not a.puzzle_dataset:
+            ap.error("--base-archive requires --puzzle-dataset")
+        manifest = extend_archive_with_puzzles(
+            a.base_archive,
+            a.puzzle_dataset,
+            a.out,
+            near_miss_distance=a.near_miss_distance,
+            source_weights=a.source_weights,
+        )
+    else:
+        manifest = build_archive(
+            a.out,
+            seed=a.seed,
+            games=a.games,
+            d_max=a.d_max,
+            val_fraction=a.val_fraction,
+            gen_bin=a.gen,
+            promotion=a.promotion,
+            counter_strike=a.counter_strike,
+            max_plies=a.max_plies,
+            sources=a.sources,
+            safe_games=a.safe_games,
+            attack_games=a.attack_games,
+            uniform_games=a.uniform_games,
+            safe_max_plies=a.safe_max_plies,
+            attack_max_plies=a.attack_max_plies,
+            uniform_max_plies=a.uniform_max_plies,
+            attack_d_max=a.attack_d_max,
+            source_weights=a.source_weights,
+            workers=a.workers,
+            puzzle_dataset=a.puzzle_dataset or None,
+            near_miss_distance=a.near_miss_distance,
+        )
     print(f"[archive] wrote {a.out}: archive_id={manifest['archive_id'][:16]} "
           f"decisive={manifest['counts']['decisive_games']} "
           f"(train={manifest['counts']['train_games']}, val={manifest['counts']['val_games']}) "
           f"entries={manifest['counts']['train_entries']}+{manifest['counts']['val_entries']}")
     for pol, rep in manifest["by_source"].items():
-        print(f"  [{pol}] attempted={rep['games_attempted']} decisive={rep['decisive_games']} "
-              f"(yield={100 * rep['yield_rate']:.1f}%, true_mates={rep['true_mates']}, "
-              f"rep={rep['repetitions']}, cutoffs={rep['cutoffs']}, "
-              f"max_plies={rep['max_plies']}, d_max={rep['d_max']}, "
-              f"median_len={rep['lengths']['median']:.0f}, {rep['elapsed_seconds']:.2f}s)")
+        if pol in ("puzzle", "near_miss"):
+            print(f"  [{pol}] train_entries={rep['train_entries']} (val=0)")
+        else:
+            print(f"  [{pol}] attempted={rep['games_attempted']} decisive={rep['decisive_games']} "
+                  f"(yield={100 * rep['yield_rate']:.1f}%, true_mates={rep['true_mates']}, "
+                  f"rep={rep['repetitions']}, cutoffs={rep['cutoffs']}, "
+                  f"max_plies={rep['max_plies']}, d_max={rep['d_max']}, "
+                  f"median_len={rep['lengths']['median']:.0f}, {rep['elapsed_seconds']:.2f}s)")
     if a.verify_after:
         res = verify_archive(a.out, gen_bin=a.gen)
         print(f"[archive] verified {res['games_verified']} games "
-              f"({res['safe_proofs_verified']} safe d=1..3 proofs), "
+              f"({res['safe_proofs_verified']} safe d=1..3 proofs, "
+              f"{res['standalone_verified']} standalone starts), "
               f"{res['entries_checked']} entries OK")
     return 0
 
