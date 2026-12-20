@@ -120,5 +120,108 @@ class ExperimentLauncherTest(unittest.TestCase):
             self.assertFalse((c_dir / "ckpt" / "iter_0002.pt").exists())
 
 
+class TsumeExperimentLauncherTest(unittest.TestCase):
+    def test_dry_run_tsume_table_presets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = subprocess.run(
+                [sys.executable, str(ROOT / "az/experiment.py"),
+                 "--exp-dir", tmp, "--runs", "tsume", "--seeds", "1", "--smoke", "--dry-run"],
+                capture_output=True, text=True, check=True,
+            )
+            plan = json.loads(r.stdout)
+            by_name = {x["run_name"]: x["resolved"] for x in plan["runs"]}
+            self.assertEqual(list(by_name.keys()), EXP.TSUME_TABLE_RUNS)
+            for name in ("A", "C"):
+                self.assertEqual(by_name[name]["init_factor"], "random")
+                self.assertEqual(by_name[name]["puzzle_fraction"], 0.0)
+            for name in ("B", "D", "D-visited", "D-initial"):
+                self.assertEqual(by_name[name]["init_factor"], "tsume")
+                self.assertAlmostEqual(by_name[name]["puzzle_fraction"], 0.05)
+                self.assertAlmostEqual(by_name[name]["puzzle_policy_weight"], 1.0)
+                self.assertAlmostEqual(by_name[name]["puzzle_value_weight"], 0.25)
+                self.assertEqual(by_name[name]["mate_nodes"], 0)
+                self.assertEqual(by_name[name]["probe_depth"], 0)
+            self.assertEqual(by_name["D-visited"]["start_mode"], "visited")
+            self.assertEqual(by_name["D-initial"]["start_mode"], "initial")
+
+    def test_tsume_six_runs_end_to_end_hash_audit_anchor_and_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            common = [
+                sys.executable, str(ROOT / "az/experiment.py"),
+                "--exp-dir", tmp, "--seeds", "1", "--smoke", "--cpu",
+                "--d-model", "16", "--blocks", "1", "--heads", "4",
+                "--workers", "2", "--games", "2", "--sims", "4", "--batch", "4",
+                "--train-steps", "2", "--train-batch", "4", "--iterations", "1",
+                "--ply-cap", "24", "--game-plies", "10", "--skip-plies", "0",
+                "--archive-safe-games", "40", "--archive-attack-games", "8", "--archive-d-max", "12",
+                "--puzzle-constructed-families", "10", "--puzzle-constructed-reps", "4",
+                "--puzzle-max-len", "3", "--puzzle-nodes", "15000", "--puzzle-complete-nodes", "10000",
+                "--pretrain-steps", "4", "--pretrain-batch", "8", "--pretrain-warmup-steps", "1",
+                "--start-d0", "4", "--start-d-max", "8", "--start-ramp-iters", "2",
+            ]
+            r = subprocess.run(common + ["--runs", "tsume"], capture_output=True, text=True, timeout=360)
+            self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
+
+            exp_man = json.loads((Path(tmp) / "experiment_manifest.json").read_text())
+            base_hash = exp_man["base_models"]["1"]["weights_sha256"]
+            pre_hash = exp_man["pretrained_models"]["1"]["weights_sha256"]
+            puzzle_id = exp_man["puzzle_dataset_id"]
+            arch_id = exp_man["archive_id"]
+            self.assertEqual(len(base_hash), 64)
+            self.assertEqual(len(pre_hash), 64)
+            self.assertNotEqual(base_hash, pre_hash)
+            self.assertEqual(len(puzzle_id), 64)
+            self.assertEqual(len(arch_id), 64)
+
+            # Verify A and C started from base_hash with 0 puzzle anchor,
+            # while B, D, D-visited, D-initial all started from the IDENTICAL pre_hash
+            # with the puzzle anchor active in every training batch!
+            for name in ("A", "C"):
+                rdir = Path(tmp) / "runs" / name / "seed_1"
+                rman = json.loads((rdir / "run_manifest.json").read_text())
+                self.assertEqual(rman["status"], "completed", name)
+                self.assertEqual(rman["resolved"]["archive_id"], arch_id, name)
+                self.assertEqual(rman["audit"]["anchor_weight_hash"], base_hash, name)
+                self.assertTrue(rman["audit"]["weights_updated"], name)
+                tlog = (rdir / "train_000000.log").read_text()
+                self.assertNotIn("[train] puzzles:", tlog, name)
+
+            for name in ("B", "D", "D-visited", "D-initial"):
+                rdir = Path(tmp) / "runs" / name / "seed_1"
+                rman = json.loads((rdir / "run_manifest.json").read_text())
+                self.assertEqual(rman["status"], "completed", name)
+                self.assertEqual(rman["resolved"]["puzzle_dataset_id"], puzzle_id, name)
+                self.assertEqual(rman["resolved"]["pretrained_weight_hash"], pre_hash, name)
+                self.assertEqual(rman["audit"]["anchor_weight_hash"], pre_hash, name)
+                self.assertTrue(rman["audit"]["weights_updated"], name)
+                for mid in rman["audit"]["iter0_model_ids"]:
+                    self.assertIn(pre_hash[:12], mid, name)
+                if name in ("B", "D"):
+                    self.assertEqual(rman["resolved"]["archive_id"], arch_id, name)
+                tlog = (rdir / "train_000000.log").read_text()
+                self.assertIn("[train] puzzles:", tlog, name)
+                self.assertIn("pw=1.0, vw=0.25", tlog, name)
+
+            # Compatible resume on D advances step 2 -> step 4
+            res_ok = subprocess.run(
+                common + ["--runs", "D", "--resume"],
+                capture_output=True, text=True, timeout=180,
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout[-2000:] + res_ok.stderr[-2000:])
+            d_dir = Path(tmp) / "runs" / "D" / "seed_1"
+            self.assertTrue((d_dir / "ckpt" / "iter_0001.pt").exists())
+            st = torch.load(d_dir / "ckpt" / "iter_0001.pt", map_location="cpu", weights_only=True)
+            self.assertEqual(st["step"], 4)
+
+            # Incompatible resume on D (changing anchor fraction) MUST be rejected
+            res_bad = subprocess.run(
+                common + ["--runs", "D", "--resume", "--anchor-puzzle-fraction", "0.10"],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertNotEqual(res_bad.returncode, 0)
+            self.assertIn("Incompatible --resume", res_bad.stderr)
+            self.assertIn("puzzle_fraction", res_bad.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

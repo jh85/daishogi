@@ -154,6 +154,8 @@ def main():
                     help="share of each batch drawn from --puzzle-dirs")
     ap.add_argument("--puzzle-policy-weight", type=float, default=1.0,
                     help="policy-loss weight of puzzle rows (0 = value-only puzzle training)")
+    ap.add_argument("--puzzle-value-weight", type=float, default=None,
+                    help="value-loss weight of puzzle rows (default: same as --value-weight)")
     ap.add_argument("--cap-score-max", type=float, default=0.0,
                     help="score ply-capped games by material, worth at most this "
                          "share of a win (0 = draws; az/material.py)")
@@ -192,6 +194,14 @@ def main():
         ap.error("--td-lambda must be finite and in [0, 1]")
     if a.skip_plies < 0:
         ap.error("--skip-plies must be nonnegative")
+    if not (0.0 <= a.puzzle_fraction < 1.0):
+        ap.error("--puzzle-fraction must be in [0, 1)")
+    if a.puzzle_fraction > 0.0 and not a.puzzle_dirs:
+        ap.error("--puzzle-fraction > 0 requires --puzzle-dirs")
+    if a.puzzle_policy_weight < 0.0:
+        ap.error("--puzzle-policy-weight must be nonnegative")
+    if a.puzzle_value_weight is not None and a.puzzle_value_weight < 0.0:
+        ap.error("--puzzle-value-weight must be nonnegative")
 
     torch.manual_seed(a.seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -275,7 +285,12 @@ def main():
             print(f"[train] surprise weighting {a.surprise_weight}: {int(known.sum())} positions "
                   f"with KL (mean {kl[known].mean():.3f}); max weight {w.max() * len(w):.1f}x uniform",
                   flush=True)
-    if len(buf) < a.batch:
+    if a.puzzle_dirs and a.puzzle_fraction > 0.0:
+        n_puzzle = max(1, min(a.batch - 1, int(round(a.batch * a.puzzle_fraction)))) if a.batch > 1 else 1
+    else:
+        n_puzzle = 0
+    n_game_needed = a.batch - n_puzzle
+    if len(buf) < max(n_game_needed, 1):
         print("[train] not enough data", flush=True)
         return 1
     wdl_targets = buf.value_targets(a.value_target, a.lam, a.td_horizon)
@@ -295,11 +310,14 @@ def main():
         print(f"[train] value target {a.value_target} (lam {a.lam}"
               + (f", horizon {a.td_horizon}" if a.value_target == "td" else "")
               + f"): mean WDL {np.round(wdl_targets.mean(0), 3)}", flush=True)
-    n_puzzle = int(round(a.batch * a.puzzle_fraction)) if a.puzzle_dirs else 0
     if n_puzzle:
         pbuf = B.Buffer(a.puzzle_dirs, skip_plies=0)
-        p_targets = pbuf.value_targets("z", a.lam)
-        print(f"[train] puzzles: {len(pbuf)} positions, {n_puzzle} per batch", flush=True)
+        if len(pbuf) == 0:
+            raise RuntimeError(f"no puzzle positions loaded from {a.puzzle_dirs}")
+        p_targets = pbuf.value_targets("z", 0.0)
+        pvw_eff = a.value_weight if a.puzzle_value_weight is None else a.puzzle_value_weight
+        print(f"[train] puzzles: {len(pbuf)} positions, {n_puzzle}/{a.batch} per batch "
+              f"(pw={a.puzzle_policy_weight}, vw={pvw_eff})", flush=True)
 
     def amp():
         return torch.autocast("cuda", dtype=torch.bfloat16,
@@ -370,9 +388,14 @@ def main():
             roww[n_game:] = a.puzzle_policy_weight
         loss_p, _ = masked_policy_ce(logp, pol_idx, pol_p, pmask, row_weights=roww)
         per_v = -(target_v * F.log_softmax(wdl.float(), dim=1)).sum(1) * vrows
-        loss_v = per_v.sum() / a.batch
         v_mean = per_v.sum() / vrows.sum().clamp(min=1)  # reported: per value row
-        loss = loss_p + a.value_weight * loss_v
+        if n_puzzle and a.puzzle_value_weight is not None and a.puzzle_value_weight != a.value_weight:
+            vroww = torch.full((a.batch,), a.value_weight, device=device)
+            vroww[n_game:] = a.puzzle_value_weight
+            loss = loss_p + (per_v * vroww).sum() / a.batch
+        else:
+            loss_v = per_v.sum() / a.batch
+            loss = loss_p + a.value_weight * loss_v
         if use_mat:
             per_m = (mat.float() - target_m) ** 2 * mrows
             loss = loss + a.material_weight * per_m.sum() / a.batch

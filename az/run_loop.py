@@ -202,6 +202,14 @@ def main():
                     help="passthrough to train.py")
     ap.add_argument("--value-fraction", type=float, default=1.0,
                     help="passthrough to train.py: value loss on this share of rows")
+    ap.add_argument("--puzzle-dirs", nargs="*", default=[],
+                    help="passthrough to train.py: proven puzzle train dirs for batch anchor")
+    ap.add_argument("--puzzle-fraction", type=float, default=0.0,
+                    help="passthrough to train.py: share of each batch drawn from --puzzle-dirs")
+    ap.add_argument("--puzzle-policy-weight", type=float, default=1.0,
+                    help="passthrough to train.py: policy-loss weight of puzzle anchor rows")
+    ap.add_argument("--puzzle-value-weight", type=float, default=None,
+                    help="passthrough to train.py: value-loss weight of puzzle anchor rows")
     ap.add_argument("--cap-score-scale", type=float, default=0.1,
                     help="passthrough to train.py")
     ap.add_argument("--train-lock", default="", help="shared file lock to serialize GPU training across branches")
@@ -284,6 +292,14 @@ def main():
         ap.error("--start-ramp-iters must be >= 0 and --visited-capacity positive")
     if a.start_mode == "backward" and not a.start_archive:
         ap.error("--start-mode backward requires at least one --start-archive directory")
+    if not (0.0 <= a.puzzle_fraction < 1.0):
+        ap.error("--puzzle-fraction must be in [0, 1)")
+    if a.puzzle_fraction > 0.0 and not a.puzzle_dirs:
+        ap.error("--puzzle-fraction > 0 requires --puzzle-dirs")
+    if a.puzzle_policy_weight < 0.0:
+        ap.error("--puzzle-policy-weight must be nonnegative")
+    if a.puzzle_value_weight is not None and a.puzzle_value_weight < 0.0:
+        ap.error("--puzzle-value-weight must be nonnegative")
     a.az = str(Path(a.az).resolve())
     engine = ([a.az] + (["--promotion", a.promotion] if a.promotion else [])
               + (["--ply-cap", str(a.ply_cap)] if a.ply_cap != 1500 else []))
@@ -614,6 +630,12 @@ def main():
             if a.soft_policy_weight > 0:
                 cmd += ["--soft-policy-weight", str(a.soft_policy_weight),
                         "--soft-policy-temp", str(a.soft_policy_temp)]
+            if a.puzzle_dirs and a.puzzle_fraction > 0.0:
+                cmd += ["--puzzle-dirs", *[str(Path(d).resolve()) for d in a.puzzle_dirs],
+                        "--puzzle-fraction", str(a.puzzle_fraction),
+                        "--puzzle-policy-weight", str(a.puzzle_policy_weight)]
+                if a.puzzle_value_weight is not None:
+                    cmd += ["--puzzle-value-weight", str(a.puzzle_value_weight)]
             if a.lr_decay_steps:
                 cmd += ["--lr-decay-steps", str(a.lr_decay_steps)]
             if a.lr:

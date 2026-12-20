@@ -32,6 +32,7 @@ from typing import Dict, List, Optional
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import make_puzzles as MP  # noqa: E402
 import make_start_archive as MSA  # noqa: E402
 import start_archive as SA  # noqa: E402
 
@@ -82,9 +83,16 @@ START_MODES: Dict[str, dict] = {
     "initial": {"start_mode": "initial"},
 }
 
-# Extension point for session 2 (e.g. tsume-pretrained starting weights).
+# Factor 3: starting weights + puzzle anchor in self-play batches (session 2).
 INIT_WEIGHTS: Dict[str, dict] = {
-    "random": {"init_weights_mode": "random"},
+    "random": {
+        "init_weights_mode": "random",
+        "puzzle_fraction": 0.0,
+    },
+    "tsume": {
+        "init_weights_mode": "tsume",
+        "puzzle_fraction": 0.05,
+    },
 }
 
 
@@ -100,9 +108,17 @@ class RunPreset:
 
 RUN_PRESETS: Dict[str, RunPreset] = {
     "A": RunPreset("A", "outcome", "backward", "random", False,
-                   "Final outcome (truncated masked), backward starts"),
+                   "Random init, no puzzle anchor, final outcome (truncated masked), backward starts"),
+    "B": RunPreset("B", "outcome", "backward", "tsume", False,
+                   "Tsume pretrained + 5% puzzle anchor, final outcome (truncated masked), backward starts"),
     "C": RunPreset("C", "td-lambda", "backward", "random", False,
-                   "TD(lambda=0.9, search), backward starts"),
+                   "Random init (same as A), no puzzle anchor, TD(lambda=0.9, search), backward starts"),
+    "D": RunPreset("D", "td-lambda", "backward", "tsume", False,
+                   "Tsume pretrained (same as B) + 5% puzzle anchor, TD(lambda=0.9, search), backward starts"),
+    "D-visited": RunPreset("D-visited", "td-lambda", "visited", "tsume", False,
+                           "Tsume pretrained (same as B) + 5% puzzle anchor, TD(lambda=0.9), visited-state starts"),
+    "D-initial": RunPreset("D-initial", "td-lambda", "initial", "tsume", False,
+                           "Tsume pretrained (same as B) + 5% puzzle anchor, TD(lambda=0.9), initial position only"),
     "A-visited": RunPreset("A-visited", "outcome", "visited", "random", False,
                            "Final outcome (truncated masked), Go-Exploit-style visited starts"),
     "C-visited": RunPreset("C-visited", "td-lambda", "visited", "random", False,
@@ -124,6 +140,10 @@ RUN_PRESETS: Dict[str, RunPreset] = {
 
 TABLE_RUNS: List[str] = [
     "A", "C", "A-visited", "C-visited", "A-initial", "C-initial", "R-solver", "R-legacy"
+]
+
+TSUME_TABLE_RUNS: List[str] = [
+    "A", "B", "C", "D", "D-visited", "D-initial"
 ]
 
 # Settings that MUST match on --resume; changing any of these makes a resume incompatible.
@@ -166,6 +186,12 @@ COMPATIBILITY_KEYS = (
     "promotion",
     "archive_id",
     "base_weight_hash",
+    "start_weight_hash",
+    "pretrained_weight_hash",
+    "puzzle_dataset_id",
+    "puzzle_fraction",
+    "puzzle_policy_weight",
+    "puzzle_value_weight",
 )
 
 
@@ -249,6 +275,107 @@ def checkpoint_weight_hash(python_bin: str, ckpt_path: Path) -> str:
     ).strip()
 
 
+def ensure_pretrained_model(
+    python_bin: str,
+    pretrained_path: Path,
+    report_path: Path,
+    base_model_path: Path,
+    base_weight_hash: str,
+    puzzle_dataset_dir: Path,
+    puzzle_dataset_id: str,
+    seed: int,
+    a: argparse.Namespace,
+    gen_bin: str,
+) -> dict:
+    """Pretrain a copy of `base_model_path` ONCE per seed via az/pretrain.py and
+    return its metadata (including pretrained_weight_hash and elapsed_seconds).
+    If `pretrained_path` already exists, validates that architecture,
+    base_weight_hash, and puzzle_dataset_id match."""
+    if pretrained_path.exists():
+        code = """
+import json, sys, torch
+sys.path.insert(0, sys.argv[1])
+import model as M
+st = torch.load(sys.argv[2], map_location='cpu', weights_only=True)
+cfg = M.net_config(st)
+pre = st.get('config', {}).get('pretrain', {})
+print(json.dumps({
+    'arch': [cfg['d_model'], cfg['blocks'], cfg['heads']],
+    'weights_sha256': M.weights_hash(st),
+    'base_weight_hash': pre.get('base_weight_hash', ''),
+    'dataset_id': pre.get('dataset_id', ''),
+    'steps': int(st.get('pretrain_steps', pre.get('steps', 0))),
+    'elapsed_seconds': float(pre.get('elapsed_seconds', 0.0)),
+}))
+"""
+        info = json.loads(subprocess.check_output(
+            [python_bin, "-c", code, str(ROOT / "az"), str(pretrained_path)], text=True
+        ).strip())
+        if info["arch"] != [int(a.d_model), int(a.blocks), int(a.heads)]:
+            raise RuntimeError(f"existing pretrained checkpoint arch mismatch: {info['arch']}")
+        if info["base_weight_hash"] and info["base_weight_hash"] != base_weight_hash:
+            raise RuntimeError(
+                f"existing pretrained checkpoint {pretrained_path} was trained from base "
+                f"{info['base_weight_hash']} != {base_weight_hash}"
+            )
+        if info["dataset_id"] and puzzle_dataset_id and info["dataset_id"] != puzzle_dataset_id:
+            raise RuntimeError(
+                f"existing pretrained checkpoint {pretrained_path} used puzzle dataset "
+                f"{info['dataset_id']} != {puzzle_dataset_id}"
+            )
+        return {
+            "path": str(pretrained_path),
+            "report_path": str(report_path) if report_path.exists() else "",
+            "base_weight_hash": base_weight_hash,
+            "weights_sha256": info["weights_sha256"],
+            "dataset_id": puzzle_dataset_id,
+            "steps": info["steps"],
+            "elapsed_seconds": info["elapsed_seconds"],
+        }
+
+    pretrained_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        python_bin, str(ROOT / "az/pretrain.py"),
+        "--dataset", str(puzzle_dataset_dir),
+        "--init-from", str(base_model_path),
+        "--out", str(pretrained_path),
+        "--report-out", str(report_path),
+        "--seed", str(seed),
+        "--steps", str(a.pretrain_steps),
+        "--batch", str(a.pretrain_batch),
+        "--lr", str(a.pretrain_lr),
+        "--warmup-steps", str(a.pretrain_warmup_steps),
+        "--optimizer", a.optimizer,
+        "--policy-weight", str(a.anchor_policy_weight),
+        "--value-weight", str(a.anchor_value_weight),
+        "--amp", a.amp,
+        "--gen", gen_bin,
+    ]
+    if a.cpu:
+        cmd.append("--cpu")
+    env = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
+    if a.cpu:
+        env["CUDA_VISIBLE_DEVICES"] = ""
+    print(f"[exp] pretraining seed {seed} from {base_model_path} -> {pretrained_path}", flush=True)
+    subprocess.run(cmd, env=env, cwd=ROOT, check=True)
+    rep = json.loads(report_path.read_text())
+    return {
+        "path": str(pretrained_path),
+        "report_path": str(report_path),
+        "base_weight_hash": base_weight_hash,
+        "weights_sha256": rep["pretrained_weight_hash"],
+        "dataset_id": rep["dataset_id"],
+        "steps": int(rep["train_stats"]["updates"]),
+        "elapsed_seconds": float(rep["train_stats"]["elapsed_seconds"]),
+        "heldout_after": {
+            "wdl_loss": rep["heldout_after"].get("wdl_loss"),
+            "policy_top1": rep["heldout_after"].get("policy_top1"),
+            "policy_mass": rep["heldout_after"].get("policy_mass"),
+            "near_miss_mean_p_win": rep["heldout_after"].get("near_miss_mean_p_win"),
+        },
+    }
+
+
 def resolve_run_spec(
     preset: RunPreset,
     seed: int,
@@ -258,6 +385,11 @@ def resolve_run_spec(
     base_model_path: Path,
     base_weight_hash: str,
     run_dir: Path,
+    puzzle_dataset_dir: Optional[Path] = None,
+    puzzle_dataset_id: str = "",
+    pretrained_model_path: Optional[Path] = None,
+    pretrained_weight_hash: str = "",
+    start_source_weights: str = "",
 ) -> dict:
     """Resolve all parameters for one (preset, seed) run."""
     vf = VALUE_TARGETS[preset.value_factor]
@@ -266,6 +398,16 @@ def resolve_run_spec(
     mate_nodes = a.solver_mate_nodes if preset.mate_solver else 0
     probe_depth = a.solver_probe_depth if preset.mate_solver else 0
     probe_nodes = a.solver_probe_nodes
+
+    is_tsume = (preset.init_factor == "tsume")
+    puzzle_fraction = float(a.anchor_puzzle_fraction) if is_tsume else 0.0
+    start_model_path = pretrained_model_path if (is_tsume and pretrained_model_path) else base_model_path
+    start_weight_hash = pretrained_weight_hash if (is_tsume and pretrained_weight_hash) else base_weight_hash
+    puzzle_train_dir = (
+        str((puzzle_dataset_dir / "train").resolve())
+        if (is_tsume and puzzle_dataset_dir is not None)
+        else ""
+    )
 
     resolved = {
         "run_name": preset.name,
@@ -289,7 +431,12 @@ def resolve_run_spec(
         "soft_policy_weight": 0.0,
         "value_fraction": 1.0,
         "sample_fraction": 1.0,
-        "puzzle_fraction": 0.0,
+        "puzzle_fraction": puzzle_fraction,
+        "puzzle_policy_weight": float(a.anchor_policy_weight),
+        "puzzle_value_weight": float(a.anchor_value_weight),
+        "puzzle_dataset_dir": str(puzzle_dataset_dir) if puzzle_dataset_dir else "",
+        "puzzle_dataset_id": puzzle_dataset_id if is_tsume else "",
+        "puzzle_train_dir": puzzle_train_dir,
         "full_prob": 1.0,
         "fast_sims": int(a.fast_sims),
         # Pinned shared training/search config
@@ -323,7 +470,7 @@ def resolve_run_spec(
         "start_d0": int(a.start_d0),
         "start_d_max": int(a.start_d_max),
         "start_ramp_iters": int(a.start_ramp_iters),
-        "start_source_weights": a.start_source_weights,
+        "start_source_weights": start_source_weights or a.start_source_weights or SA.DEFAULT_SOURCE_WEIGHTS_STR,
         "no_selfplay_archive": bool(a.no_selfplay_archive),
         "visited_capacity": int(a.visited_capacity),
         "promotion": a.promotion,
@@ -331,6 +478,10 @@ def resolve_run_spec(
         "archive_id": archive_id if sf["start_mode"] == "backward" else "",
         "base_model_path": str(base_model_path),
         "base_weight_hash": base_weight_hash,
+        "pretrained_model_path": str(pretrained_model_path) if (is_tsume and pretrained_model_path) else "",
+        "pretrained_weight_hash": pretrained_weight_hash if is_tsume else "",
+        "start_model_path": str(start_model_path),
+        "start_weight_hash": start_weight_hash,
         "run_dir": str(run_dir),
     }
     return resolved
@@ -392,6 +543,13 @@ def build_run_loop_command(spec: dict, python_bin: str, az_bin: str, resume: boo
         "--eval-max-batch", str(spec["eval_max_batch"]),
         "--eval-batch-wait-ms", str(spec["eval_batch_wait_ms"]),
     ]
+    if spec["puzzle_fraction"] > 0.0 and spec["puzzle_train_dir"]:
+        cmd += [
+            "--puzzle-dirs", spec["puzzle_train_dir"],
+            "--puzzle-fraction", str(spec["puzzle_fraction"]),
+            "--puzzle-policy-weight", str(spec["puzzle_policy_weight"]),
+            "--puzzle-value-weight", str(spec["puzzle_value_weight"]),
+        ]
     if spec["mask_truncated"]:
         cmd.append("--mask-truncated")
     if spec["dynamic_games"]:
@@ -407,7 +565,7 @@ def build_run_loop_command(spec: dict, python_bin: str, az_bin: str, resume: boo
     if resume:
         cmd.append("--resume")
     else:
-        cmd += ["--init-from", spec["base_model_path"], "--fresh-init"]
+        cmd += ["--init-from", spec["start_model_path"], "--fresh-init"]
     return cmd
 
 
@@ -513,6 +671,15 @@ def apply_smoke_defaults(a: argparse.Namespace) -> None:
         "solver_mate_nodes": 500,
         "solver_probe_depth": 3,
         "solver_probe_nodes": 500,
+        "pretrain_steps": 8,
+        "pretrain_batch": 16,
+        "pretrain_lr": 1e-3,
+        "pretrain_warmup_steps": 2,
+        "puzzle_constructed_families": 16,
+        "puzzle_constructed_reps": 4,
+        "puzzle_max_len": 5,
+        "puzzle_nodes": 20000,
+        "puzzle_complete_nodes": 10000,
     }
     full = {
         "d_model": 256,
@@ -550,6 +717,15 @@ def apply_smoke_defaults(a: argparse.Namespace) -> None:
         "solver_mate_nodes": 5000,
         "solver_probe_depth": 3,
         "solver_probe_nodes": 2000,
+        "pretrain_steps": 500,
+        "pretrain_batch": 256,
+        "pretrain_lr": 1e-3,
+        "pretrain_warmup_steps": 50,
+        "puzzle_constructed_families": 200,
+        "puzzle_constructed_reps": 10,
+        "puzzle_max_len": 7,
+        "puzzle_nodes": 100000,
+        "puzzle_complete_nodes": 50000,
     }
     defaults = smoke if a.smoke else full
     for k, v in defaults.items():
@@ -568,12 +744,20 @@ def select_presets(run_args: List[str]) -> List[RunPreset]:
                 for r in TABLE_RUNS:
                     if r not in names:
                         names.append(r)
+            elif tok in ("tsume", "session2"):
+                for r in TSUME_TABLE_RUNS:
+                    if r not in names:
+                        names.append(r)
+            elif tok == "all-tsume":
+                for r in TABLE_RUNS + [x for x in TSUME_TABLE_RUNS if x not in TABLE_RUNS]:
+                    if r not in names:
+                        names.append(r)
             elif tok in RUN_PRESETS:
                 if tok not in names:
                     names.append(tok)
             else:
                 raise ValueError(
-                    f"unknown run {tok!r}; choose 'all' or from {sorted(RUN_PRESETS.keys())}"
+                    f"unknown run {tok!r}; choose 'all', 'tsume', 'all-tsume' or from {sorted(RUN_PRESETS.keys())}"
                 )
     if not names:
         raise ValueError("no runs selected")
@@ -585,7 +769,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--exp-dir", required=True,
                     help="root directory for this experiment (isolated base_models/, archive/, runs/)")
     ap.add_argument("--runs", nargs="+", default=["all"],
-                    help="run names ('all' for the 8 table runs, or e.g. A C A-initial C-h64 C-network)")
+                    help="run names ('all' for session 1's 8 runs, 'tsume' for session 2's 6-row table A B C D D-visited D-initial, 'all-tsume', or specific names)")
     ap.add_argument("--seeds", type=int, nargs="+", default=[1],
                     help="one or more experiment seeds")
     ap.add_argument("--smoke", action="store_true",
@@ -596,6 +780,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="resume existing run directories (rejects incompatible settings)")
     ap.add_argument("--start-archive", default="",
                     help="existing backward-start archive dir (auto-generated under exp-dir/archive if omitted)")
+    ap.add_argument("--puzzle-dataset", default="",
+                    help="existing verified puzzle dataset dir (auto-generated under exp-dir/puzzles if tsume runs selected)")
+    ap.add_argument("--puzzle-seed", type=int, default=1)
+    ap.add_argument("--puzzle-constructed-families", type=int, default=None)
+    ap.add_argument("--puzzle-constructed-reps", type=int, default=None)
+    ap.add_argument("--puzzle-max-len", type=int, default=None)
+    ap.add_argument("--puzzle-nodes", type=int, default=None)
+    ap.add_argument("--puzzle-complete-nodes", type=int, default=None)
+    ap.add_argument("--near-miss-distance", type=int, default=16,
+                    help="nominal backward distance for near-miss starts in extended archive")
+    ap.add_argument("--pretrain-steps", type=int, default=None)
+    ap.add_argument("--pretrain-batch", type=int, default=None)
+    ap.add_argument("--pretrain-lr", type=float, default=None)
+    ap.add_argument("--pretrain-warmup-steps", type=int, default=None)
+    ap.add_argument("--anchor-puzzle-fraction", type=float, default=0.05,
+                    help="proven puzzle share per self-play batch for tsume runs (default 0.05)")
+    ap.add_argument("--anchor-policy-weight", type=float, default=1.0,
+                    help="policy loss weight for pretraining and puzzle anchor rows (default 1.0)")
+    ap.add_argument("--anchor-value-weight", type=float, default=0.25,
+                    help="value loss weight for pretraining and puzzle anchor rows (default 0.25)")
     ap.add_argument("--archive-seed", type=int, default=1,
                     help="seed for auto-generated start archive")
     ap.add_argument("--archive-sources", default="safe,attack",
@@ -646,7 +850,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--start-d0", type=int, default=None)
     ap.add_argument("--start-d-max", type=int, default=None)
     ap.add_argument("--start-ramp-iters", type=int, default=None)
-    ap.add_argument("--start-source-weights", default=SA.DEFAULT_SOURCE_WEIGHTS_STR)
+    ap.add_argument("--start-source-weights", default="",
+                    help="source=weight pairs (default: session-1 weights for v2 archive, extended weights for v3 archive)")
     ap.add_argument("--no-selfplay-archive", action="store_true")
     ap.add_argument("--visited-capacity", type=int, default=None)
     ap.add_argument("--solver-mate-nodes", type=int, default=None)
@@ -667,55 +872,176 @@ def main(argv: Optional[List[str]] = None) -> int:
     if a.cpu:
         a.amp = "off"
     presets = select_presets(a.runs)
-    SA.parse_source_weights(a.start_source_weights)
+    if a.start_source_weights:
+        SA.parse_source_weights(a.start_source_weights)
 
     exp_dir = Path(a.exp_dir).resolve()
     az_bin = str(Path(a.az).resolve())
     gen_bin = str(Path(a.gen).resolve())
 
     needs_archive = any(START_MODES[p.start_factor]["start_mode"] == "backward" for p in presets)
+    needs_tsume = any(p.init_factor == "tsume" for p in presets)
+    use_puzzles = needs_tsume or bool(a.puzzle_dataset)
+
+    puzzle_dataset_dir: Optional[Path] = None
+    puzzle_dataset_id = ""
+    puzzle_gen_sec = 0.0
     archive_dir: Optional[Path] = None
     archive_id = ""
     archive_gen_sec = 0.0
+    archive_has_puzzles = False
 
+    # 1. Resolve explicit --puzzle-dataset if given.
+    if a.puzzle_dataset:
+        puzzle_dataset_dir = Path(a.puzzle_dataset).resolve()
+        pman = json.loads((puzzle_dataset_dir / "manifest.json").read_text())
+        puzzle_dataset_id = str(pman["dataset_id"])
+
+    # 2. Resolve or build start archive (and auto-generate puzzles first/alongside when needed).
+    safe_mp = a.archive_safe_max_plies if a.smoke else (
+        a.archive_safe_max_plies if a.archive_safe_max_plies != 1500 else a.ply_cap
+    )
     if a.start_archive:
         archive_dir = Path(a.start_archive).resolve()
         manifest = SA.read_archive_manifest(archive_dir)
         archive_id = manifest["archive_id"]
+        archive_has_puzzles = ("puzzle" in manifest.get("sources", []) or int(manifest.get("schema_version", 1)) >= 3)
     elif needs_archive:
         archive_dir = exp_dir / "archive"
         if (archive_dir / "manifest.json").exists():
             manifest = SA.read_archive_manifest(archive_dir)
             archive_id = manifest["archive_id"]
+            archive_has_puzzles = ("puzzle" in manifest.get("sources", []) or int(manifest.get("schema_version", 1)) >= 3)
         elif a.dry_run:
             archive_id = "<will-be-generated>"
+            archive_has_puzzles = use_puzzles
         else:
-            t0 = time.time()
-            safe_mp = a.archive_safe_max_plies if a.smoke else (
-                a.archive_safe_max_plies if a.archive_safe_max_plies != 1500 else a.ply_cap
-            )
-            manifest = MSA.build_archive(
-                archive_dir,
-                seed=a.archive_seed,
-                games=a.archive_games,
-                d_max=a.archive_d_max,
-                val_fraction=a.archive_val_fraction,
-                gen_bin=gen_bin,
+            if use_puzzles and puzzle_dataset_dir is None:
+                # Build base safe+attack archive -> build puzzles keeping exact split -> extend archive!
+                base_arch_dir = exp_dir / "archive_base"
+                t0 = time.time()
+                MSA.build_archive(
+                    base_arch_dir,
+                    seed=a.archive_seed,
+                    games=a.archive_games,
+                    d_max=a.archive_d_max,
+                    val_fraction=a.archive_val_fraction,
+                    gen_bin=gen_bin,
+                    promotion=a.promotion,
+                    sources=a.archive_sources,
+                    safe_games=a.archive_safe_games,
+                    attack_games=a.archive_attack_games,
+                    uniform_games=a.archive_uniform_games,
+                    safe_max_plies=safe_mp,
+                    attack_max_plies=safe_mp,
+                    attack_d_max=a.archive_attack_d_max,
+                    source_weights=SA.DEFAULT_SOURCE_WEIGHTS_STR,
+                    workers=a.archive_workers,
+                )
+                archive_gen_sec += time.time() - t0
+                puzzle_dataset_dir = exp_dir / "puzzles"
+                if (puzzle_dataset_dir / "manifest.json").exists():
+                    pman = json.loads((puzzle_dataset_dir / "manifest.json").read_text())
+                    puzzle_dataset_id = str(pman["dataset_id"])
+                else:
+                    tp0 = time.time()
+                    pman = MP.build_verified_dataset(
+                        puzzle_dataset_dir,
+                        seed=a.puzzle_seed,
+                        start_archive=str(base_arch_dir),
+                        constructed_families=a.puzzle_constructed_families,
+                        constructed_reps=a.puzzle_constructed_reps,
+                        max_len=a.puzzle_max_len,
+                        nodes=a.puzzle_nodes,
+                        complete_nodes=a.puzzle_complete_nodes,
+                        ply_cap=a.ply_cap,
+                        promotion=a.promotion,
+                        workers=a.archive_workers,
+                        gen_bin=Path(gen_bin),
+                    )
+                    puzzle_gen_sec = time.time() - tp0
+                    puzzle_dataset_id = str(pman["dataset_id"])
+                    print(f"[exp] built verified puzzle dataset {puzzle_dataset_dir} in {puzzle_gen_sec:.2f}s "
+                          f"(dataset_id={puzzle_dataset_id[:16]})", flush=True)
+                t1 = time.time()
+                manifest = MSA.extend_archive_with_puzzles(
+                    base_arch_dir,
+                    puzzle_dataset_dir,
+                    archive_dir,
+                    near_miss_distance=a.near_miss_distance,
+                    source_weights=a.start_source_weights or SA.DEFAULT_EXTENDED_SOURCE_WEIGHTS_STR,
+                )
+                archive_gen_sec += time.time() - t1
+                archive_id = manifest["archive_id"]
+                archive_has_puzzles = True
+                print(f"[exp] built extended archive {archive_dir} in {archive_gen_sec:.2f}s "
+                      f"(archive_id={archive_id[:16]})", flush=True)
+            else:
+                t0 = time.time()
+                manifest = MSA.build_archive(
+                    archive_dir,
+                    seed=a.archive_seed,
+                    games=a.archive_games,
+                    d_max=a.archive_d_max,
+                    val_fraction=a.archive_val_fraction,
+                    gen_bin=gen_bin,
+                    promotion=a.promotion,
+                    sources=a.archive_sources,
+                    safe_games=a.archive_safe_games,
+                    attack_games=a.archive_attack_games,
+                    uniform_games=a.archive_uniform_games,
+                    safe_max_plies=safe_mp,
+                    attack_max_plies=safe_mp,
+                    attack_d_max=a.archive_attack_d_max,
+                    source_weights=a.start_source_weights or (
+                        SA.DEFAULT_EXTENDED_SOURCE_WEIGHTS_STR if puzzle_dataset_dir else SA.DEFAULT_SOURCE_WEIGHTS_STR
+                    ),
+                    workers=a.archive_workers,
+                    puzzle_dataset=str(puzzle_dataset_dir) if puzzle_dataset_dir else None,
+                    near_miss_distance=a.near_miss_distance,
+                )
+                archive_gen_sec = time.time() - t0
+                archive_id = manifest["archive_id"]
+                archive_has_puzzles = bool(puzzle_dataset_dir)
+                print(f"[exp] built archive {archive_dir} in {archive_gen_sec:.2f}s "
+                      f"(archive_id={archive_id[:16]})", flush=True)
+
+    # 3. If tsume runs are selected and puzzle_dataset_dir wasn't built yet (e.g. --start-archive given or visited/initial only).
+    if needs_tsume and puzzle_dataset_dir is None:
+        puzzle_dataset_dir = exp_dir / "puzzles"
+        if (puzzle_dataset_dir / "manifest.json").exists():
+            pman = json.loads((puzzle_dataset_dir / "manifest.json").read_text())
+            puzzle_dataset_id = str(pman["dataset_id"])
+        elif a.dry_run:
+            puzzle_dataset_id = "<will-be-generated>"
+        else:
+            tp0 = time.time()
+            pman = MP.build_verified_dataset(
+                puzzle_dataset_dir,
+                seed=a.puzzle_seed,
+                start_archive=str(archive_dir) if (archive_dir and (archive_dir / "manifest.json").exists()) else None,
+                natural_games=a.archive_safe_games,
+                constructed_families=a.puzzle_constructed_families,
+                constructed_reps=a.puzzle_constructed_reps,
+                max_len=a.puzzle_max_len,
+                nodes=a.puzzle_nodes,
+                complete_nodes=a.puzzle_complete_nodes,
+                ply_cap=a.ply_cap,
                 promotion=a.promotion,
-                sources=a.archive_sources,
-                safe_games=a.archive_safe_games,
-                attack_games=a.archive_attack_games,
-                uniform_games=a.archive_uniform_games,
-                safe_max_plies=safe_mp,
-                attack_max_plies=safe_mp,
-                attack_d_max=a.archive_attack_d_max,
-                source_weights=a.start_source_weights,
                 workers=a.archive_workers,
+                gen_bin=Path(gen_bin),
             )
-            archive_gen_sec = time.time() - t0
-            archive_id = manifest["archive_id"]
-            print(f"[exp] built archive {archive_dir} in {archive_gen_sec:.2f}s "
-                  f"(archive_id={archive_id[:16]})", flush=True)
+            puzzle_gen_sec = time.time() - tp0
+            puzzle_dataset_id = str(pman["dataset_id"])
+            print(f"[exp] built verified puzzle dataset {puzzle_dataset_dir} in {puzzle_gen_sec:.2f}s "
+                  f"(dataset_id={puzzle_dataset_id[:16]})", flush=True)
+
+    effective_source_weights = (
+        a.start_source_weights
+        if a.start_source_weights
+        else (SA.DEFAULT_EXTENDED_SOURCE_WEIGHTS_STR if archive_has_puzzles else SA.DEFAULT_SOURCE_WEIGHTS_STR)
+    )
+    SA.parse_source_weights(effective_source_weights)
 
     ginfo = git_info()
     dinfo = device_info(a.python)
@@ -723,8 +1049,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         dinfo["device"] = "cpu (forced)"
         dinfo["cuda"] = False
 
-    # Prepare one shared base model per seed (or explicit --init-weights-path).
+    # Prepare one shared base model per seed (and one shared tsume-pretrained copy per seed if needed).
     base_models: Dict[int, dict] = {}
+    pretrained_models: Dict[int, dict] = {}
     for seed in a.seeds:
         if a.init_weights_path:
             bpath = Path(a.init_weights_path).resolve()
@@ -737,14 +1064,41 @@ def main(argv: Optional[List[str]] = None) -> int:
                 bhash = ensure_base_model(a.python, bpath, seed, a.d_model, a.blocks, a.heads)
         base_models[seed] = {"path": str(bpath), "weights_sha256": bhash}
 
+        if needs_tsume:
+            ppath = exp_dir / "pretrained_models" / f"seed_{seed}" / "pretrained.pt"
+            prep_path = exp_dir / "pretrained_models" / f"seed_{seed}" / "pretrained.report.json"
+            if a.dry_run and not ppath.exists():
+                pretrained_models[seed] = {
+                    "path": str(ppath),
+                    "report_path": str(prep_path),
+                    "base_weight_hash": bhash,
+                    "weights_sha256": f"<will-be-pretrained-seed-{seed}>",
+                    "dataset_id": puzzle_dataset_id,
+                    "steps": int(a.pretrain_steps),
+                    "elapsed_seconds": 0.0,
+                }
+            else:
+                pretrained_models[seed] = ensure_pretrained_model(
+                    a.python, ppath, prep_path, bpath, bhash,
+                    puzzle_dataset_dir, puzzle_dataset_id, seed, a, gen_bin,
+                )
+
     planned = []
     for seed in a.seeds:
         bpath = Path(base_models[seed]["path"])
         bhash = base_models[seed]["weights_sha256"]
+        pm_info = pretrained_models.get(seed)
+        ppath = Path(pm_info["path"]) if pm_info else None
+        phash = pm_info["weights_sha256"] if pm_info else ""
         for preset in presets:
             run_dir = exp_dir / "runs" / preset.name / f"seed_{seed}"
             spec = resolve_run_spec(
-                preset, seed, a, archive_dir, archive_id, bpath, bhash, run_dir
+                preset, seed, a, archive_dir, archive_id, bpath, bhash, run_dir,
+                puzzle_dataset_dir=puzzle_dataset_dir,
+                puzzle_dataset_id=puzzle_dataset_id,
+                pretrained_model_path=ppath,
+                pretrained_weight_hash=phash,
+                start_source_weights=effective_source_weights,
             )
             manifest_path = run_dir / "run_manifest.json"
             if a.resume:
@@ -769,7 +1123,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             "device": dinfo,
             "archive_dir": str(archive_dir) if archive_dir else "",
             "archive_id": archive_id,
+            "puzzle_dataset_dir": str(puzzle_dataset_dir) if puzzle_dataset_dir else "",
+            "puzzle_dataset_id": puzzle_dataset_id,
             "base_models": {str(k): v for k, v in base_models.items()},
+            "pretrained_models": {str(k): v for k, v in pretrained_models.items()},
             "runs": [
                 {"run_name": p.name, "seed": s, "run_dir": str(rd), "command": cmd, "resolved": sp}
                 for p, s, rd, sp, cmd in planned
@@ -793,8 +1150,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             archive_gen_sec if archive_gen_sec > 0
             else exp_manifest.get("archive_generation_seconds", 0.0)
         ),
+        "puzzle_dataset_dir": (
+            str(puzzle_dataset_dir) if puzzle_dataset_dir
+            else exp_manifest.get("puzzle_dataset_dir", "")
+        ),
+        "puzzle_dataset_id": puzzle_dataset_id or exp_manifest.get("puzzle_dataset_id", ""),
+        "puzzle_generation_seconds": (
+            puzzle_gen_sec if puzzle_gen_sec > 0
+            else exp_manifest.get("puzzle_generation_seconds", 0.0)
+        ),
         "base_models": {**exp_manifest.get("base_models", {}),
                         **{str(k): v for k, v in base_models.items()}},
+        "pretrained_models": {**exp_manifest.get("pretrained_models", {}),
+                              **{str(k): v for k, v in pretrained_models.items()}},
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     })
     exp_manifest_path.write_text(json.dumps(exp_manifest, indent=2) + "\n")
@@ -844,7 +1212,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"run {preset.name} (seed {seed}) failed with exit code {proc.returncode}; "
                 f"see {run_dir / 'loop.log'}"
             )
-        audit = audit_run_outputs(a.python, run_dir, spec["base_weight_hash"])
+        audit = audit_run_outputs(a.python, run_dir, spec["start_weight_hash"])
+        if spec["init_factor"] == "tsume":
+            if spec["pretrained_weight_hash"] == spec["base_weight_hash"]:
+                raise RuntimeError(
+                    f"pretrained_weight_hash equals base_weight_hash in {run_dir}"
+                )
         rman["audit"] = audit
         rman["status"] = "completed"
         manifest_path.write_text(json.dumps(rman, indent=2) + "\n")
