@@ -54,9 +54,11 @@ import model as M  # noqa: E402
 import puzzle_eval as PE  # noqa: E402
 import start_archive as SA  # noqa: E402
 
-PROBE_DISTANCES: Tuple[int, ...] = (
-    1, 2, 3, 5, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256
+PROBE_PAIRS: Tuple[Tuple[int, int], ...] = (
+    (1, 2), (3, 4), (5, 6), (7, 8), (11, 12), (15, 16), (23, 24),
+    (31, 32), (47, 48), (63, 64), (95, 96), (127, 128), (191, 192), (255, 256),
 )
+PROBE_DISTANCES: Tuple[int, ...] = tuple(d for pair in PROBE_PAIRS for d in pair)
 
 
 def free_port() -> int:
@@ -101,6 +103,7 @@ def _encode_probe_from_games(
     label_list: List[int] = []
     stm_list: List[int] = []
     ply_list: List[int] = []
+    game_idx_list: List[int] = []
     game_id_list: List[str] = []
 
     if not games:
@@ -111,12 +114,13 @@ def _encode_probe_from_games(
             "labels": np.zeros((0,), dtype=np.int32),
             "stm": np.zeros((0,), dtype=np.int32),
             "plies": np.zeros((0,), dtype=np.int32),
+            "game_idx": np.zeros((0,), dtype=np.int32),
             "game_ids": [],
         }
 
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
         try:
-            for g in games:
+            for g_idx, g in enumerate(games):
                 moves = g["moves"]
                 n = len(moves)
                 winner = int(g["result"])  # 1 = sente, -1 = gote
@@ -151,6 +155,7 @@ def _encode_probe_from_games(
                         label_list.append(stm_won)
                         stm_list.append(stm)
                         ply_list.append(ply)
+                        game_idx_list.append(g_idx)
                         game_id_list.append(str(g.get("game_id", "")))
                     if ply >= max(target_plies):
                         break
@@ -178,6 +183,7 @@ def _encode_probe_from_games(
         "labels": np.asarray(label_list, dtype=np.int32),
         "stm": np.asarray(stm_list, dtype=np.int32),
         "plies": np.asarray(ply_list, dtype=np.int32),
+        "game_idx": np.asarray(game_idx_list, dtype=np.int32),
         "game_ids": game_id_list,
     }
 
@@ -185,6 +191,9 @@ def _encode_probe_from_games(
 def save_probe(probe_dir: Path, name: str, probe: dict, meta: dict) -> Path:
     probe_dir.mkdir(parents=True, exist_ok=True)
     npz_path = probe_dir / f"{name}.npz"
+    game_idx = probe.get("game_idx")
+    if game_idx is None:
+        game_idx = np.full((len(probe["labels"]),), -1, dtype=np.int32)
     np.savez_compressed(
         npz_path,
         packed=probe["packed"],
@@ -193,9 +202,11 @@ def save_probe(probe_dir: Path, name: str, probe: dict, meta: dict) -> Path:
         labels=probe["labels"],
         stm=probe["stm"],
         plies=probe["plies"],
+        game_idx=np.asarray(game_idx, dtype=np.int32),
     )
     meta_out = {
         **meta,
+        "has_game_idx": True,
         "positions": int(len(probe["labels"])),
         "distances_present": sorted(int(x) for x in set(probe["distances"].tolist())),
         "counts_by_distance": {
@@ -209,15 +220,20 @@ def save_probe(probe_dir: Path, name: str, probe: dict, meta: dict) -> Path:
 
 
 def load_probe(npz_path: Path) -> dict:
-    z = np.load(npz_path)
-    return {
-        "packed": z["packed"],
-        "progress": z["progress"],
-        "distances": z["distances"],
-        "labels": z["labels"],
-        "stm": z["stm"],
-        "plies": z["plies"],
-    }
+    with np.load(npz_path) as z:
+        out = {
+            "packed": z["packed"],
+            "progress": z["progress"],
+            "distances": z["distances"],
+            "labels": z["labels"],
+            "stm": z["stm"],
+            "plies": z["plies"],
+        }
+        if "game_idx" in z.files:
+            out["game_idx"] = z["game_idx"]
+        else:
+            out["game_idx"] = np.full((len(out["labels"]),), -1, dtype=np.int32)
+        return out
 
 
 def build_or_load_archive_probe(
@@ -230,23 +246,30 @@ def build_or_load_archive_probe(
     require_true_mate: bool = False,
     distances: Sequence[int] = PROBE_DISTANCES,
     max_games: int = 0,
+    probe_dir: Optional[Path] = None,
 ) -> Tuple[dict, dict]:
     """Build (or load cached) fixed distance probe from held-out (val) games of
     the requested archive `sources`. Primary probe uses held-out `safe` mate
-    games (exact labels at d <= 3); legacy uniform probe is opt-in."""
+    games (exact labels at d <= 3); legacy uniform probe is opt-in.
+    Cache is keyed on archive_id, ply_cap, sources, distances, and game_idx."""
     manifest = SA.read_archive_manifest(archive_dir)
-    probe_dir = exp_dir / "probes"
-    npz_path = probe_dir / f"{probe_name}.npz"
-    meta_path = probe_dir / f"{probe_name}_meta.json"
+    pdir = Path(probe_dir) if probe_dir is not None else (exp_dir / "probes")
+    npz_path = pdir / f"{probe_name}.npz"
+    meta_path = pdir / f"{probe_name}_meta.json"
     src_list = list(sources)
+    dist_list_req = [int(d) for d in distances]
     if npz_path.exists() and meta_path.exists():
         meta = json.loads(meta_path.read_text())
         if (meta.get("archive_id") == manifest["archive_id"]
                 and meta.get("ply_cap") == int(ply_cap)
                 and meta.get("max_games", 0) == int(max_games)
                 and meta.get("sources") == src_list
-                and meta.get("require_true_mate", False) == bool(require_true_mate)):
-            return load_probe(npz_path), meta
+                and meta.get("require_true_mate", False) == bool(require_true_mate)
+                and meta.get("distances") == dist_list_req
+                and meta.get("has_game_idx", False)):
+            with np.load(npz_path) as z_chk:
+                if "game_idx" in z_chk.files:
+                    return load_probe(npz_path), meta
 
     all_val = SA.load_archive_games(archive_dir, split="val")
     val_games = [
@@ -260,7 +283,7 @@ def build_or_load_archive_probe(
     probe = _encode_probe_from_games(
         val_games,
         ply_cap=ply_cap,
-        distances=distances,
+        distances=dist_list_req,
         gen_bin=gen_bin,
         promotion=manifest.get("promotion", ""),
         counter_strike=manifest.get("counter_strike", ""),
@@ -274,9 +297,10 @@ def build_or_load_archive_probe(
         "exact_labels_up_to_d": 3 if require_true_mate else None,
         "ply_cap": int(ply_cap),
         "max_games": int(max_games),
+        "distances": dist_list_req,
         "source_games": len(val_games),
     }
-    save_probe(probe_dir, probe_name, probe, meta)
+    save_probe(pdir, probe_name, probe, meta)
     return probe, json.loads(meta_path.read_text())
 
 
@@ -287,12 +311,13 @@ def build_or_load_safe_probe(
     gen_bin: str,
     distances: Sequence[int] = PROBE_DISTANCES,
     max_games: int = 0,
+    probe_dir: Optional[Path] = None,
 ) -> Tuple[dict, dict]:
     """Primary fixed distance probe from held-out `safe` true-mate games."""
     return build_or_load_archive_probe(
         exp_dir, archive_dir, ply_cap=ply_cap, gen_bin=gen_bin,
         probe_name="safe_probe", sources=("safe",), require_true_mate=True,
-        distances=distances, max_games=max_games,
+        distances=distances, max_games=max_games, probe_dir=probe_dir,
     )
 
 
@@ -303,46 +328,38 @@ def build_or_load_random_probe(
     gen_bin: str,
     distances: Sequence[int] = PROBE_DISTANCES,
     max_games: int = 0,
+    probe_dir: Optional[Path] = None,
 ) -> Tuple[dict, dict]:
     """Legacy held-out uniform random-game probe (opt-in via --include-uniform-probe)."""
     return build_or_load_archive_probe(
         exp_dir, archive_dir, ply_cap=ply_cap, gen_bin=gen_bin,
         probe_name="uniform_probe", sources=("uniform", "random"), require_true_mate=False,
-        distances=distances, max_games=max_games,
+        distances=distances, max_games=max_games, probe_dir=probe_dir,
     )
 
 
-def score_checkpoint_on_probe(
-    ckpt_path: Path,
+def summarize_probe_scores(
+    probs: np.ndarray,
     probe: dict,
-    device: str = "cpu",
-    batch_size: int = 256,
-) -> List[dict]:
-    """Score raw network (no search) on a distance probe. Returns one dict per
-    distance present plus an 'all' aggregate row."""
+    pairs: Sequence[Tuple[int, int]] = PROBE_PAIRS,
+) -> Tuple[List[dict], List[dict]]:
+    """Summarize raw-network WDL probabilities `(N, 3)` on a distance probe.
+
+    Returns `(per_distance_rows, pair_rows)`:
+      - `per_distance_rows`: one row per distance present + `"all"`, including `mean_p_win`.
+      - `pair_rows`: one row per adjacent odd/even pair present + `"all_pairs"`
+        (unweighted mean across pairs), including within-game `paired_acc`.
+    """
     n = int(len(probe["labels"]))
     if n == 0:
-        return []
-    state = torch.load(ckpt_path, map_location="cpu", weights_only=True)
-    net = M.DaiNet(**M.net_config(state)).to(device).eval()
-    M.load_weights(net, state["model"] if "model" in state else state)
+        return [], []
+    probs = np.asarray(probs, dtype=np.float64)
+    y = np.asarray(probe["labels"], dtype=np.int32)
+    dists = np.asarray(probe["distances"], dtype=np.int32)
+    game_idx = np.asarray(
+        probe.get("game_idx", np.full((n,), -1, dtype=np.int32)), dtype=np.int32
+    )
 
-    probs = np.empty((n, 3), dtype=np.float64)
-    packed = probe["packed"]
-    prog = probe["progress"]
-    with torch.no_grad():
-        for s in range(0, n, batch_size):
-            e = min(s + batch_size, n)
-            planes = M.unpack_batch_device(packed[s:e].tobytes(), prog[s:e], device)
-            if device == "cuda":
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    _, wdl = net(planes)
-            else:
-                _, wdl = net(planes)
-            probs[s:e] = F.softmax(wdl.float(), dim=1).cpu().numpy()
-
-    y = probe["labels"].astype(np.int32)
-    dists = probe["distances"]
     wl_score = probs[:, 0] - probs[:, 2]
     p_win_cond = np.clip(probs[:, 0] / np.maximum(probs[:, 0] + probs[:, 2], 1e-9), 1e-6, 1.0 - 1e-6)
     bce_all = -(y * np.log(p_win_cond) + (1 - y) * np.log(1.0 - p_win_cond))
@@ -364,13 +381,119 @@ def score_checkpoint_on_probe(
             "ce": round(float(bce_all[mask].mean()), 6),
             "wdl_ce": round(float(wdl_ce_all[mask].mean()), 6),
             "mean_draw_prob": round(float(probs[mask, 1].mean()), 6),
+            "mean_p_win": round(float(p_win_cond[mask].mean()), 6),
         }
 
-    rows = []
+    dist_rows = []
     for d in sorted(int(x) for x in set(dists.tolist())):
-        rows.append(summarize_slice(dists == d, d))
-    rows.append(summarize_slice(np.ones(n, dtype=bool), "all"))
-    return rows
+        dist_rows.append(summarize_slice(dists == d, d))
+    dist_rows.append(summarize_slice(np.ones(n, dtype=bool), "all"))
+
+    pair_rows = []
+    for d_odd, d_even in pairs:
+        odd_mask = dists == int(d_odd)
+        even_mask = dists == int(d_even)
+        pair_mask = odd_mask | even_mask
+        if not pair_mask.any():
+            continue
+        pos_mask = odd_mask
+        neg_mask = even_mask
+        n_pos = int(pos_mask.sum())
+        n_neg = int(neg_mask.sum())
+        # AUC uses winner-to-move (odd) as positive and loser-to-move (even) as negative
+        # when labels follow parity, or label==1 vs label==0 within the pair.
+        sc_pair = wl_score[pair_mask]
+        y_pair = y[pair_mask]
+        auc_val = float(HL.auc(sc_pair[y_pair == 1], sc_pair[y_pair == 0]))
+
+        # Within-game paired accuracy: share of games having both odd & even
+        # positions where wl_score(odd) > wl_score(even).
+        odd_by_g: Dict[int, float] = {}
+        for idx in np.where(odd_mask)[0]:
+            g = int(game_idx[idx])
+            if g >= 0:
+                odd_by_g[g] = float(wl_score[idx])
+        even_by_g: Dict[int, float] = {}
+        for idx in np.where(even_mask)[0]:
+            g = int(game_idx[idx])
+            if g >= 0:
+                even_by_g[g] = float(wl_score[idx])
+        common_g = [g for g in odd_by_g if g in even_by_g]
+        n_paired = len(common_g)
+        paired_acc = (
+            round(float(sum(1 for g in common_g if odd_by_g[g] > even_by_g[g]) / n_paired), 6)
+            if n_paired > 0 else None
+        )
+
+        pair_rows.append({
+            "pair": f"{d_odd}-{d_even}",
+            "n_pos": n_pos,
+            "n_neg": n_neg,
+            "auc": None if math.isnan(auc_val) else round(auc_val, 6),
+            "ce": round(float(bce_all[pair_mask].mean()), 6),
+            "ce_pos": round(float(bce_all[pos_mask].mean()), 6) if n_pos > 0 else None,
+            "ce_neg": round(float(bce_all[neg_mask].mean()), 6) if n_neg > 0 else None,
+            "mean_p_win_pos": round(float(p_win_cond[pos_mask].mean()), 6) if n_pos > 0 else None,
+            "mean_p_win_neg": round(float(p_win_cond[neg_mask].mean()), 6) if n_neg > 0 else None,
+            "n_games_paired": n_paired,
+            "paired_acc": paired_acc,
+        })
+
+    if pair_rows:
+        def _u_mean(key: str) -> Optional[float]:
+            vals = [float(r[key]) for r in pair_rows if r[key] is not None]
+            return round(float(np.mean(vals)), 6) if vals else None
+
+        pair_rows.append({
+            "pair": "all_pairs",
+            "n_pos": int(sum(r["n_pos"] for r in pair_rows)),
+            "n_neg": int(sum(r["n_neg"] for r in pair_rows)),
+            "auc": _u_mean("auc"),
+            "ce": _u_mean("ce"),
+            "ce_pos": _u_mean("ce_pos"),
+            "ce_neg": _u_mean("ce_neg"),
+            "mean_p_win_pos": _u_mean("mean_p_win_pos"),
+            "mean_p_win_neg": _u_mean("mean_p_win_neg"),
+            "n_games_paired": int(sum(r["n_games_paired"] for r in pair_rows)),
+            "paired_acc": _u_mean("paired_acc"),
+        })
+
+    return dist_rows, pair_rows
+
+
+def score_checkpoint_on_probe(
+    ckpt_path: Path,
+    probe: dict,
+    device: str = "cpu",
+    batch_size: int = 256,
+    return_pairs: bool = False,
+):
+    """Score raw network (no search) on a distance probe.
+    Returns `per_distance_rows` by default, or `(per_distance_rows, pair_rows)`
+    when `return_pairs=True`."""
+    n = int(len(probe["labels"]))
+    if n == 0:
+        return ([], []) if return_pairs else []
+    state = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    net = M.DaiNet(**M.net_config(state)).to(device).eval()
+    M.load_weights(net, state["model"] if "model" in state else state)
+
+    probs = np.empty((n, 3), dtype=np.float64)
+    packed = probe["packed"]
+    prog = probe["progress"]
+    with torch.no_grad():
+        for s in range(0, n, batch_size):
+            e = min(s + batch_size, n)
+            planes = M.unpack_batch_device(packed[s:e].tobytes(), prog[s:e], device)
+            if device == "cuda":
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    _, wdl = net(planes)
+            else:
+                _, wdl = net(planes)
+            probs[s:e] = F.softmax(wdl.float(), dim=1).cpu().numpy()
+
+    dist_rows, pair_rows = summarize_probe_scores(probs, probe)
+    return (dist_rows, pair_rows) if return_pairs else dist_rows
 
 
 # --- Self-play statistics ----------------------------------------------------
@@ -1105,12 +1228,25 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
     first_res = discovered_runs[0][3]["resolved"]
     ply_cap = int(first_res["ply_cap"])
     promotion = str(first_res.get("promotion", ""))
-    archive_dir = Path(exp_man["archive_dir"]) if exp_man.get("archive_dir") else None
+    raw_arch = exp_man.get("archive_dir") or first_res.get("archive_dir", "")
+    archive_dir = Path(raw_arch) if raw_arch else None
+    if archive_dir is not None and not archive_dir.exists() and (exp_dir / "archive").exists():
+        archive_dir = exp_dir / "archive"
     puzzle_dataset_dir_str = getattr(a, "puzzle_dataset", "") or exp_man.get("puzzle_dataset_dir", "")
     puzzle_dataset_dir = Path(puzzle_dataset_dir_str) if puzzle_dataset_dir_str else None
     if puzzle_dataset_dir is not None and not (puzzle_dataset_dir / "manifest.json").exists():
         puzzle_dataset_dir = None
     puzzle_eval_split = getattr(a, "puzzle_eval_split", "val")
+
+    # Output roots: default to `<exp-dir>` (`<exp-dir>/summary`, `<exp-dir>/probes`).
+    # When `--out-dir DIR` is set, write all summary files, probe caches, and
+    # eval outputs under `DIR` and write NOTHING inside `--exp-dir`.
+    out_dir_arg = getattr(a, "out_dir", "") or ""
+    out_root = Path(out_dir_arg).resolve() if out_dir_arg else exp_dir
+    summary_dir = out_root / "summary"
+    probe_dir = out_root / "probes"
+    eval_root = out_root / "eval"
+    eval_heldout_root = out_root / "eval_heldout"
 
     # Resolve frozen opponent + fixed held-out middlegame/endgame starts.
     frozen_opponent = None
@@ -1138,14 +1274,14 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
     if archive_dir and archive_dir.exists():
         safe_probe, safe_probe_meta = build_or_load_safe_probe(
             exp_dir, archive_dir, ply_cap=ply_cap, gen_bin=a.gen,
-            max_games=a.probe_max_games,
+            max_games=a.probe_max_games, probe_dir=probe_dir,
         )
         print(f"[measure] safe probe (primary): {safe_probe_meta['positions']} positions "
               f"from {safe_probe_meta['source_games']} held-out safe mate games", flush=True)
         if a.include_uniform_probe:
             uniform_probe, uniform_probe_meta = build_or_load_random_probe(
                 exp_dir, archive_dir, ply_cap=ply_cap, gen_bin=a.gen,
-                max_games=a.probe_max_games,
+                max_games=a.probe_max_games, probe_dir=probe_dir,
             )
             print(f"[measure] uniform probe (opt-in legacy): {uniform_probe_meta['positions']} positions "
                   f"from {uniform_probe_meta['source_games']} held-out uniform games", flush=True)
@@ -1157,15 +1293,17 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
     selfplay_sd_rows: List[dict] = []
     pooled_sd_raw: Dict[Tuple[str, str, Optional[int]], dict] = {}
     safe_probe_rows: List[dict] = []
+    safe_probe_pair_rows: List[dict] = []
     uniform_probe_rows: List[dict] = []
+    uniform_probe_pair_rows: List[dict] = []
     puzzle_metric_rows: List[dict] = []
     strength_rows: List[dict] = []
     heldout_strength_rows: List[dict] = []
 
     # Cache probe, puzzle, & strength results by checkpoint weights_sha256 so
     # shared iteration-0 anchor.pt is evaluated once per seed without redundant compute.
-    safe_probe_cache: Dict[str, List[dict]] = {}
-    uniform_probe_cache: Dict[str, List[dict]] = {}
+    safe_probe_cache: Dict[str, Tuple[List[dict], List[dict]]] = {}
+    uniform_probe_cache: Dict[str, Tuple[List[dict], List[dict]]] = {}
     puzzle_metric_cache: Dict[str, dict] = {}
     strength_cache: Dict[Tuple, dict] = {}
     heldout_strength_cache: Dict[Tuple, dict] = {}
@@ -1250,18 +1388,21 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
                 wh = c["weights_sha256"]
                 if wh not in safe_probe_cache:
                     safe_probe_cache[wh] = score_checkpoint_on_probe(
-                        c["path"], safe_probe, device=device
+                        c["path"], safe_probe, device=device, return_pairs=True
                     )
-                for prow in safe_probe_cache[wh]:
-                    safe_probe_rows.append({
-                        "run_name": rname,
-                        "seed": seed,
-                        "checkpoint": c["label"],
-                        "completed_iters": c["completed_iters"],
-                        "updates": c["updates"],
-                        "weights_sha256": wh[:16],
-                        **prow,
-                    })
+                dist_rows, pair_rows = safe_probe_cache[wh]
+                ckpt_meta = {
+                    "run_name": rname,
+                    "seed": seed,
+                    "checkpoint": c["label"],
+                    "completed_iters": c["completed_iters"],
+                    "updates": c["updates"],
+                    "weights_sha256": wh[:16],
+                }
+                for prow in dist_rows:
+                    safe_probe_rows.append({**ckpt_meta, **prow})
+                for pr in pair_rows:
+                    safe_probe_pair_rows.append({**ckpt_meta, **pr})
 
         # Score legacy uniform probe ONLY if explicitly requested via --include-uniform-probe.
         if uniform_probe is not None and len(uniform_probe["labels"]) > 0:
@@ -1269,18 +1410,21 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
                 wh = c["weights_sha256"]
                 if wh not in uniform_probe_cache:
                     uniform_probe_cache[wh] = score_checkpoint_on_probe(
-                        c["path"], uniform_probe, device=device
+                        c["path"], uniform_probe, device=device, return_pairs=True
                     )
-                for prow in uniform_probe_cache[wh]:
-                    uniform_probe_rows.append({
-                        "run_name": rname,
-                        "seed": seed,
-                        "checkpoint": c["label"],
-                        "completed_iters": c["completed_iters"],
-                        "updates": c["updates"],
-                        "weights_sha256": wh[:16],
-                        **prow,
-                    })
+                dist_rows, pair_rows = uniform_probe_cache[wh]
+                ckpt_meta = {
+                    "run_name": rname,
+                    "seed": seed,
+                    "checkpoint": c["label"],
+                    "completed_iters": c["completed_iters"],
+                    "updates": c["updates"],
+                    "weights_sha256": wh[:16],
+                }
+                for prow in dist_rows:
+                    uniform_probe_rows.append({**ckpt_meta, **prow})
+                for pr in pair_rows:
+                    uniform_probe_pair_rows.append({**ckpt_meta, **pr})
 
         # Score raw-network puzzle metrics (forgetting + near-miss overconfidence)
         # at EVERY saved checkpoint, including iteration 0, without search.
@@ -1326,7 +1470,7 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
             for c in eval_list:
                 for sm_name, mn, pd, pn in solver_modes:
                     out_json = (
-                        exp_dir / "eval" / rname / f"seed_{seed}"
+                        eval_root / rname / f"seed_{seed}"
                         / f"{c['label']}_solver_{sm_name}.json"
                     )
                     cache_key = (
@@ -1398,7 +1542,7 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
             for c in hs_list:
                 for sm_name, mn, pd, pn in solver_modes:
                     out_json = (
-                        exp_dir / "eval_heldout" / rname / f"seed_{seed}"
+                        eval_heldout_root / rname / f"seed_{seed}"
                         / f"{c['label']}_solver_{sm_name}.json"
                     )
                     cache_key = (
@@ -1452,38 +1596,43 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
 
     # 3. Second probe from pooled decisive evaluation games, reported separately.
     eval_probe_rows: List[dict] = []
+    eval_probe_pair_rows: List[dict] = []
     eval_probe_meta = {"probe_type": "pooled_decisive_eval", "source_games": len(pooled_eval_games), "positions": 0}
     if pooled_eval_games:
         eval_probe = _encode_probe_from_games(
             pooled_eval_games, ply_cap=ply_cap, distances=PROBE_DISTANCES,
             gen_bin=a.gen, promotion=promotion,
         )
-        save_probe(exp_dir / "probes", "eval_probe", eval_probe, {
+        save_probe(probe_dir, "eval_probe", eval_probe, {
             "probe_type": "pooled_decisive_eval",
             "ply_cap": ply_cap,
+            "distances": [int(d) for d in PROBE_DISTANCES],
             "source_games": len(pooled_eval_games),
         })
-        eval_probe_meta = json.loads((exp_dir / "probes" / "eval_probe_meta.json").read_text())
+        eval_probe_meta = json.loads((probe_dir / "eval_probe_meta.json").read_text())
         print(f"[measure] eval probe: {eval_probe_meta['positions']} positions "
               f"from {len(pooled_eval_games)} pooled decisive eval games", flush=True)
-        eval_probe_cache: Dict[str, List[dict]] = {}
+        eval_probe_cache: Dict[str, Tuple[List[dict], List[dict]]] = {}
         for rname, seed, rdir, _ in discovered_runs:
             for c in discover_checkpoints(rdir):
                 wh = c["weights_sha256"]
                 if wh not in eval_probe_cache:
                     eval_probe_cache[wh] = score_checkpoint_on_probe(
-                        c["path"], eval_probe, device=device
+                        c["path"], eval_probe, device=device, return_pairs=True
                     )
-                for prow in eval_probe_cache[wh]:
-                    eval_probe_rows.append({
-                        "run_name": rname,
-                        "seed": seed,
-                        "checkpoint": c["label"],
-                        "completed_iters": c["completed_iters"],
-                        "updates": c["updates"],
-                        "weights_sha256": wh[:16],
-                        **prow,
-                    })
+                dist_rows, pair_rows = eval_probe_cache[wh]
+                ckpt_meta = {
+                    "run_name": rname,
+                    "seed": seed,
+                    "checkpoint": c["label"],
+                    "completed_iters": c["completed_iters"],
+                    "updates": c["updates"],
+                    "weights_sha256": wh[:16],
+                }
+                for prow in dist_rows:
+                    eval_probe_rows.append({**ckpt_meta, **prow})
+                for pr in pair_rows:
+                    eval_probe_pair_rows.append({**ckpt_meta, **pr})
 
     # 4. Per-run scalar metric table at final checkpoint for aggregation & paired diffs.
     final_metrics: Dict[Tuple[str, int], dict] = {}
@@ -1499,7 +1648,7 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
             "updates": r["updates"],
             "elapsed_seconds": r["elapsed_seconds"],
         }
-    # Attach final checkpoint primary safe-probe AUC/CE (all & short d<=8) and strength score/win_rate
+    # Attach final checkpoint primary safe-probe AUC/CE (all, all_pairs, short d<=8)
     sp_by_key = defaultdict(list)
     for row in safe_probe_rows:
         sp_by_key[(row["run_name"], row["seed"])].append(row)
@@ -1514,6 +1663,17 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
         final_metrics[key]["safe_probe_auc_short_le8"] = (
             round(float(np.mean(short_aucs)), 6) if short_aucs else None
         )
+
+    spp_by_key = defaultdict(list)
+    for row in safe_probe_pair_rows:
+        spp_by_key[(row["run_name"], row["seed"])].append(row)
+    for key, rows in spp_by_key.items():
+        max_it = max(x["completed_iters"] for x in rows)
+        last_rows = [x for x in rows if x["completed_iters"] == max_it]
+        all_pairs_row = next((x for x in last_rows if x["pair"] == "all_pairs"), None)
+        if all_pairs_row:
+            final_metrics[key]["safe_probe_auc_all_pairs"] = all_pairs_row["auc"]
+            final_metrics[key]["safe_probe_paired_acc_all_pairs"] = all_pairs_row["paired_acc"]
 
     st_by_key = defaultdict(list)
     for row in strength_rows:
@@ -1549,7 +1709,8 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
     runs_present = sorted(set(r["run_name"] for r in per_seed_runs))
     metric_keys = [
         "decisive_rate", "truncation_rate", "decisive_games_per_hour", "mean_game_length",
-        "safe_probe_auc_all", "safe_probe_auc_short_le8", "safe_probe_ce_all",
+        "safe_probe_auc_all", "safe_probe_auc_all_pairs", "safe_probe_paired_acc_all_pairs",
+        "safe_probe_auc_short_le8", "safe_probe_ce_all",
         "puzzle_wdl_loss", "puzzle_policy_top1", "puzzle_policy_mass", "near_miss_mean_p_win",
         "strength_score_solver_off", "strength_win_rate_solver_off", "strength_cap_rate_solver_off",
         "strength_score_solver_on", "strength_win_rate_solver_on",
@@ -1707,21 +1868,29 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
         "selfplay_by_source_distance": selfplay_sd_rows,
         "selfplay_pooled_by_source_distance": pooled_sd_rows,
         "safe_probe_results": safe_probe_rows,
+        "safe_probe_pair_results": safe_probe_pair_rows,
         "eval_probe_results": eval_probe_rows,
+        "eval_probe_pair_results": eval_probe_pair_rows,
         "puzzle_metrics": puzzle_metric_rows,
         "strength_results": strength_rows,
         "heldout_strength_results": heldout_strength_rows,
     }
     if a.include_uniform_probe:
         summary["uniform_probe_results"] = uniform_probe_rows
+        summary["uniform_probe_pair_results"] = uniform_probe_pair_rows
 
-    out_dir = exp_dir / "summary"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    summary_dir.mkdir(parents=True, exist_ok=True)
+    (summary_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     probe_cols = [
         "run_name", "seed", "checkpoint", "completed_iters", "updates",
         "weights_sha256", "distance", "n", "n_pos", "n_neg", "auc", "ce",
-        "wdl_ce", "mean_draw_prob",
+        "wdl_ce", "mean_draw_prob", "mean_p_win",
+    ]
+    probe_pair_cols = [
+        "run_name", "seed", "checkpoint", "completed_iters", "updates",
+        "weights_sha256", "pair", "n_pos", "n_neg", "auc", "ce",
+        "ce_pos", "ce_neg", "mean_p_win_pos", "mean_p_win_neg",
+        "n_games_paired", "paired_acc",
     ]
     puzzle_cols = [
         "run_name", "seed", "checkpoint", "completed_iters", "updates",
@@ -1744,27 +1913,33 @@ def measure_and_summarize(a: argparse.Namespace) -> dict:
         "group", "lhs", "rhs", "comparison", "metric", "n_seeds",
         "mean_diff", "std_diff", "sem_diff",
     ]
-    write_csv(out_dir / "runs_per_seed.csv", per_seed_runs)
-    write_csv(out_dir / "selfplay_by_iter.csv", selfplay_iter_rows)
-    write_csv(out_dir / "selfplay_by_source_distance.csv", selfplay_sd_rows)
-    write_csv(out_dir / "selfplay_pooled_by_source_distance.csv", pooled_sd_rows)
-    write_csv(out_dir / "safe_probe.csv", safe_probe_rows, fieldnames=probe_cols)
-    write_csv(out_dir / "eval_probe.csv", eval_probe_rows, fieldnames=probe_cols)
+    write_csv(summary_dir / "runs_per_seed.csv", per_seed_runs)
+    write_csv(summary_dir / "selfplay_by_iter.csv", selfplay_iter_rows)
+    write_csv(summary_dir / "selfplay_by_source_distance.csv", selfplay_sd_rows)
+    write_csv(summary_dir / "selfplay_pooled_by_source_distance.csv", pooled_sd_rows)
+    write_csv(summary_dir / "safe_probe.csv", safe_probe_rows, fieldnames=probe_cols)
+    write_csv(summary_dir / "safe_probe_pairs.csv", safe_probe_pair_rows, fieldnames=probe_pair_cols)
+    write_csv(summary_dir / "eval_probe.csv", eval_probe_rows, fieldnames=probe_cols)
+    write_csv(summary_dir / "eval_probe_pairs.csv", eval_probe_pair_rows, fieldnames=probe_pair_cols)
     if puzzle_metric_rows or puzzle_dataset_dir is not None:
-        write_csv(out_dir / "puzzle_metrics.csv", puzzle_metric_rows, fieldnames=puzzle_cols)
+        write_csv(summary_dir / "puzzle_metrics.csv", puzzle_metric_rows, fieldnames=puzzle_cols)
     if a.include_uniform_probe:
-        write_csv(out_dir / "uniform_probe.csv", uniform_probe_rows, fieldnames=probe_cols)
-    write_csv(out_dir / "strength.csv", strength_rows, fieldnames=strength_cols)
+        write_csv(summary_dir / "uniform_probe.csv", uniform_probe_rows, fieldnames=probe_cols)
+        write_csv(summary_dir / "uniform_probe_pairs.csv", uniform_probe_pair_rows, fieldnames=probe_pair_cols)
+    write_csv(summary_dir / "strength.csv", strength_rows, fieldnames=strength_cols)
     if heldout_strength_rows or (frozen_opponent and heldout_starts and not skip_heldout):
-        write_csv(out_dir / "heldout_strength.csv", heldout_strength_rows, fieldnames=heldout_strength_cols)
-    write_csv(out_dir / "paired_differences.csv", paired_diff_rows, fieldnames=diff_cols)
-    print(f"[measure] wrote summary JSON and CSVs to {out_dir}", flush=True)
+        write_csv(summary_dir / "heldout_strength.csv", heldout_strength_rows, fieldnames=heldout_strength_cols)
+    write_csv(summary_dir / "paired_differences.csv", paired_diff_rows, fieldnames=diff_cols)
+    print(f"[measure] wrote summary JSON and CSVs to {summary_dir} (probes in {probe_dir})", flush=True)
     return summary
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--exp-dir", required=True, help="experiment directory created by az/experiment.py")
+    ap.add_argument("--out-dir", default="",
+                    help="write summary files and probe cache under DIR instead of --exp-dir "
+                         "(leaves --exp-dir completely untouched)")
     ap.add_argument("--runs", nargs="*", default=[], help="optional subset of run names")
     ap.add_argument("--eval-games", type=int, default=4,
                     help="even number of paired-color games vs random per checkpoint (default 4)")
