@@ -60,6 +60,38 @@ def value_rows(rng, n_game, batch, fraction):
     return m
 
 
+def masked_policy_ce(logp, pol_idx, pol_p, pol_mask, row_weights=None, normalize_by_unmasked=False):
+    """Sparse soft policy cross-entropy that safely handles masked rows and
+    all-masked minibatches (returning differentiable 0.0 with zero gradient and
+    no NaN/empty-concat crash).
+
+    Returns (loss_p_tensor, n_unmasked_int).
+    """
+    device = logp.device
+    batch = logp.shape[0]
+    active_bi = []
+    active_mi = []
+    active_mp = []
+    n_unmasked = 0
+    for i, (idx_arr, p_arr) in enumerate(zip(pol_idx, pol_p)):
+        if float(pol_mask[i]) > 0.0 and len(idx_arr) > 0:
+            active_bi.append(np.full(len(idx_arr), i, dtype=np.int64))
+            active_mi.append(idx_arr)
+            active_mp.append(p_arr)
+            n_unmasked += 1
+    if n_unmasked == 0:
+        return logp.sum() * 0.0, 0
+    bi = torch.from_numpy(np.concatenate(active_bi)).to(device)
+    mi = torch.from_numpy(np.concatenate(active_mi)).to(device)
+    mp = torch.from_numpy(np.concatenate(active_mp)).to(device)
+    denom = float(n_unmasked) if normalize_by_unmasked else float(batch)
+    if row_weights is not None:
+        loss_p = -(mp * logp[bi, mi] * row_weights[bi]).sum() / denom
+    else:
+        loss_p = -(mp * logp[bi, mi]).sum() / denom
+    return loss_p, n_unmasked
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--games-dirs", nargs="+", required=True)
@@ -265,7 +297,7 @@ def main():
               + f"): mean WDL {np.round(wdl_targets.mean(0), 3)}", flush=True)
     n_puzzle = int(round(a.batch * a.puzzle_fraction)) if a.puzzle_dirs else 0
     if n_puzzle:
-        pbuf = B.Buffer(a.puzzle_dirs)
+        pbuf = B.Buffer(a.puzzle_dirs, skip_plies=0)
         p_targets = pbuf.value_targets("z", a.lam)
         print(f"[train] puzzles: {len(pbuf)} positions, {n_puzzle} per batch", flush=True)
 
@@ -284,11 +316,13 @@ def main():
             idx = rng.choice(len(buf), size=n_game, replace=len(buf) < n_game)
         packed, prog, (pol_idx, pol_p) = buf.batch(idx)
         tv = wdl_targets[idx]
+        pmask = buf.pol_mask[idx].copy()
         if n_puzzle:
             pidx = rng.choice(len(pbuf), size=n_puzzle, replace=len(pbuf) < n_puzzle)
             pp, pprog, (ppi, ppp) = pbuf.batch(pidx)
             packed, prog = np.concatenate([packed, pp]), np.concatenate([prog, pprog])
             pol_idx, pol_p = pol_idx + ppi, pol_p + ppp
+            pmask = np.concatenate([pmask, pbuf.pol_mask[pidx]])
             tv = np.concatenate([tv, p_targets[pidx]])
         if use_mat:  # puzzle rows have no material target
             tm = np.full(a.batch, np.nan, dtype=np.float32)
@@ -329,17 +363,12 @@ def main():
             else:
                 policy, wdl = net(planes)
         logp = F.log_softmax(policy.float(), dim=1)
-        # sparse soft cross-entropy over the visited moves
-        bi = torch.from_numpy(np.concatenate(
-            [np.full(len(p), i) for i, p in enumerate(pol_idx)])).to(device)
-        mi = torch.from_numpy(np.concatenate(pol_idx)).to(device)
-        mp = torch.from_numpy(np.concatenate(pol_p)).to(device)
+        # sparse soft cross-entropy over unmasked rows (safe on all-masked minibatches)
+        roww = None
         if n_puzzle and a.puzzle_policy_weight != 1.0:
             roww = torch.ones(a.batch, device=device)
             roww[n_game:] = a.puzzle_policy_weight
-            loss_p = -(mp * logp[bi, mi] * roww[bi]).sum() / a.batch
-        else:
-            loss_p = -(mp * logp[bi, mi]).sum() / a.batch
+        loss_p, _ = masked_policy_ce(logp, pol_idx, pol_p, pmask, row_weights=roww)
         per_v = -(target_v * F.log_softmax(wdl.float(), dim=1)).sum(1) * vrows
         loss_v = per_v.sum() / a.batch
         v_mean = per_v.sum() / vrows.sum().clamp(min=1)  # reported: per value row
@@ -354,11 +383,23 @@ def main():
             s_mean = per_s.sum() / srows.sum().clamp(min=1)
         if use_soft:
             # the visit distribution ^ (1/T), renormalized per row
-            sp = mp ** (1.0 / a.soft_policy_temp)
-            norm = torch.zeros(a.batch, device=device).index_add_(0, bi, sp)
-            sp = sp / norm.clamp(min=1e-12)[bi]
-            slogp = F.log_softmax(soft.float(), dim=1)
-            loss_soft = -(sp * slogp[bi, mi]).sum() / a.batch
+            bi = torch.from_numpy(np.concatenate(
+                [np.full(len(p), i, dtype=np.int64) for i, p in enumerate(pol_idx)
+                 if float(pmask[i]) > 0.0 and len(p) > 0] or [np.zeros(0, dtype=np.int64)])).to(device)
+            mi = torch.from_numpy(np.concatenate(
+                [idx_a for i, idx_a in enumerate(pol_idx)
+                 if float(pmask[i]) > 0.0 and len(idx_a) > 0] or [np.zeros(0, dtype=np.int64)])).to(device)
+            mp = torch.from_numpy(np.concatenate(
+                [p_a for i, p_a in enumerate(pol_p)
+                 if float(pmask[i]) > 0.0 and len(p_a) > 0] or [np.zeros(0, dtype=np.float32)])).to(device)
+            if len(bi) > 0:
+                sp = mp ** (1.0 / a.soft_policy_temp)
+                norm = torch.zeros(a.batch, device=device).index_add_(0, bi, sp)
+                sp = sp / norm.clamp(min=1e-12)[bi]
+                slogp = F.log_softmax(soft.float(), dim=1)
+                loss_soft = -(sp * slogp[bi, mi]).sum() / a.batch
+            else:
+                loss_soft = soft.sum() * 0.0
             loss = loss + a.soft_policy_weight * loss_soft
         if use_fate:
             bce = F.binary_cross_entropy_with_logits(out["fate"].float(), fate_cap, reduction="none")
