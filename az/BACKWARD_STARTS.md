@@ -5,7 +5,7 @@ This document describes the reproducible experiment framework built on commit
 understanding **backward from the end of the game** breaks the 1,500-ply draw-cap
 bottleneck in Dai Shogi AlphaZero self-play.
 
-> **Scope of Sessions 1, 1b, and 2:** Session 1 implemented TD(λ) value targets,
+> **Scope of Sessions 1, 1b, 2, and 1c:** Session 1 implemented TD(λ) value targets,
 > explicit truncation handling, backward and visited-state start modes, the
 > reproducible launcher, and measurement tooling. Session 1b replaced the
 > default uniformly random start source and distance probe with `safe` true-mate
@@ -16,7 +16,10 @@ bottleneck in Dai Shogi AlphaZero self-play.
 > puzzle-only supervised pretraining (`az/pretrain.py`), the 5% puzzle anchor
 > in self-play batches (`B`, `D`, `D-visited`, `D-initial`), raw-network puzzle
 > / near-miss overconfidence tracking, held-out middlegame/endgame strength
-> matches against a frozen opponent, and 2×2 interaction accounting.
+> matches against a frozen opponent, and 2×2 interaction accounting. Session 1c
+> upgrades the distance probes to 14 adjacent odd/even pairs with within-game
+> `paired_acc` and `--out-dir` read-only measurement, and adds the per-game
+> value-loss cap `--value-game-cap N`.
 
 ---
 
@@ -207,19 +210,70 @@ repetition planes (111–112), and source ply count `start_ply` for the progress
 plane `min(ply / plyCap(), 1.0)`. `--game-plies` counts plies after the start
 and does not alter the encoder's denominator (`plyCap()`).
 
+### Per-game value cap (`--value-game-cap N`)
+
+Long decisive games (especially those starting from the initial position) can
+contribute hundreds of correlated rows that share a single outcome, allowing
+final-outcome runs to memorize a handful of long games. `--value-game-cap N`
+(default `0` = off; available on `az/train.py`, `az/run_loop.py`, and
+`az/experiment.py`) bounds each self-play game's total value-loss contribution:
+
+- For each self-play game in the replay buffer, let $n$ be the number of its
+  rows whose value mask is positive for the active value target. Every such
+  row has its value-loss weight multiplied by $\min(1, N / n)$.
+- Applied via per-row weights (no subsampling and **no** batch
+  renormalization); policy loss and all auxiliary losses are unchanged.
+- Puzzle rows (explicit WDL labels, whether in `--puzzle-dirs` or the buffer)
+  always keep weight `1`, and masked rows (such as truncated games under
+  `outcome`) remain `0`.
+- Applies uniformly to every value target (`outcome`, `td-lambda`, `blend`,
+  etc.) and prints one summary line per training call reporting the cap, how
+  many games were capped, and the share of total value weight kept.
+- Recorded in resolved run settings and the run manifest, and checked by
+  `--resume` compatibility (`COMPATIBILITY_KEYS`; older manifests without the
+  key count as `0`).
+
 ### Distance probes
 
+- **Why adjacent odd/even pairs are required (parity problem):** In a decisive
+  royal-capture game, the winner makes the final move. At $d$ plies before the
+  end, the side to move is therefore always the winner when $d$ is odd and
+  always the loser when $d$ is even. Any single fixed distance has only one
+  label (leaving single-distance AUC undefined), and a pooled AUC across
+  unbalanced distances confounds "who is winning" with "how near is the end".
+- **Paired probe distances:** `PROBE_DISTANCES` consists of 14 adjacent
+  odd/even pairs:
+  `(1,2)`, `(3,4)`, `(5,6)`, `(7,8)`, `(11,12)`, `(15,16)`, `(23,24)`,
+  `(31,32)`, `(47,48)`, `(63,64)`, `(95,96)`, `(127,128)`, `(191,192)`,
+  `(255,256)`.
 - **Primary probe (`safe_probe`):** Built from held-out (`val`) `safe` true-mate
-  games at $d \in \{1, 2, 3, 5, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256\}$.
-  Labels at $d \le 3$ are exact game-theoretic outcomes under mate play. Note
-  that at any single fixed distance $d$ in royal-capture games, all positions
-  share the same parity relative to the final capture (odd $d$ = side to move
-  wins, even $d$ = side to move loses), so per-distance accuracy is measured by
-  cross-entropy (`ce`, `wdl_ce`), while `distance="all"` reports pooled AUC
-  across winning and losing distances.
+  games at all 28 distances. Labels at $d \le 3$ are exact game-theoretic
+  outcomes under mate play.
+  - `safe_probe.csv` keeps one row per distance (plus `distance="all"`) and
+    adds `mean_p_win` (mean conditional win probability `p_win_cond` for the
+    side to move).
+  - `safe_probe_pairs.csv` reports one row per adjacent pair (e.g. `3-4`) plus
+    an `all_pairs` row (unweighted mean across pairs) with columns `pair`,
+    `n_pos`, `n_neg`, `auc`, `ce`, `ce_pos`, `ce_neg`, `mean_p_win_pos`,
+    `mean_p_win_neg`, `n_games_paired`, and `paired_acc`. Here `pos` is the
+    winner-to-move position (odd $d$), `neg` is the loser-to-move position
+    (even $d$), and `paired_acc` is the within-game share (over games
+    contributing both positions of the pair) where `wl_score` at odd $d$
+    exceeds `wl_score` at even $d$.
+  - `summary.json` and `paired_differences.csv` report `safe_probe_auc_all_pairs`
+    next to the legacy pooled `safe_probe_auc_all`.
 - **Evaluation probe (`eval_probe`):** Built at summary time from decisive
   evaluation games pooled across all runs and checkpoints (strictly excluded
-  from training), reported separately.
+  from training), producing both `eval_probe.csv` and `eval_probe_pairs.csv`.
+- **Probe cache & `--out-dir DIR`:** Probe caches store the distance list in
+  their metadata JSON and a per-row `game_idx` array in `.npz`; caches built
+  with a different distance list or missing `game_idx` are rebuilt
+  automatically. Passing `--out-dir DIR` to `az/measure_experiment.py` writes
+  summary files (`DIR/summary/`), probe caches (`DIR/probes/`), and any eval
+  artifacts under `DIR` while leaving `--exp-dir` completely untouched. Older
+  experiment directories created at `c0a76cc` (schema-v2 archive, run manifests
+  without Session 2 fields) can be measured directly in read-only mode with
+  `--runs A C --skip-strength --out-dir DIR`.
 - **Legacy uniform probe (`uniform_probe`):** Built and reported only when
   `--include-uniform-probe` is passed to `az/measure_experiment.py`.
 
@@ -288,8 +342,9 @@ Do **not** launch the full sweep and multiple seeds immediately:
    the **same** extended schema-v3 archive.
 2. **Inspect the backward wave before scaling:** Run `az/measure_experiment.py`
    and inspect:
-   - `summary/safe_probe.csv` — check whether the value-accuracy wave moves
-     backward from short distances to longer distances in `D`.
+   - `summary/safe_probe_pairs.csv` and `summary/safe_probe.csv` — check
+     whether per-pair AUC and within-game `paired_acc` move backward from short
+     pairs (`1-2`, `3-4`, …) to longer pairs in `D`.
    - `summary/puzzle_metrics.csv` — verify `D` retains raw-net puzzle accuracy
      without catastrophic forgetting and monitor `near_miss_mean_p_win`.
    - `summary/selfplay_pooled_by_source_distance.csv` — decisive rate, ply-1
@@ -401,11 +456,16 @@ deterministic chunks and produce identical `dataset_id` / `archive_id`.
   --pretrain-steps 20 --pretrain-batch 16 --pretrain-warmup-steps 4 \
   --start-d0 4 --start-d-max 16 --start-ramp-iters 4
 
-# Evaluate & summarize the smoke run
+# Evaluate & summarize the smoke run (add --out-dir DIR to leave --exp-dir untouched)
 ~/venv/bin/python az/measure_experiment.py \
   --exp-dir az/data/tsume_anchor_smoke --eval-games 4 --eval-sims 8 --eval-batch 4 \
   --eval-mate-nodes 200 --eval-probe-depth 2 --eval-probe-nodes 200 \
   --heldout-start-pairs 2 --heldout-game-plies 16 --eval-ckpts last --cpu
+
+# Read-only re-measurement of an older c0a76cc experiment directory into a separate output directory
+~/venv/bin/python az/measure_experiment.py \
+  --exp-dir az/data/exp_old_ac --runs A C --skip-strength \
+  --out-dir az/data/exp_old_ac_paired_probe
 ```
 
 ### 5.6 Resuming a run
@@ -444,11 +504,11 @@ etc.) are rejected before launching.
   --train-steps 100 --train-batch 256 --max-positions 500000 \
   --pretrain-steps 500 --pretrain-batch 256 --pretrain-lr 1e-3 \
   --anchor-puzzle-fraction 0.05 --anchor-policy-weight 1.0 --anchor-value-weight 0.25 \
-  --iterations 50 --ply-cap 1500 --game-plies 256 \
+  --iterations 50 --ply-cap 1500 --game-plies 256 --value-game-cap 100 \
   --start-d0 8 --start-d-max 256 --start-ramp-iters 50 --init-start-prob 0.1 \
   --start-source-weights safe=0.5,attack=0.1,selfplay=0.25,puzzle=0.1,near_miss=0.05,uniform=0.0
 
-# 3. Evaluate wave 1 and inspect safe_probe.csv + puzzle_metrics.csv
+# 3. Evaluate wave 1 and inspect safe_probe_pairs.csv, safe_probe.csv, and puzzle_metrics.csv
 ~/venv/bin/python az/measure_experiment.py \
   --exp-dir az/data/exp_tsume --eval-games 20 --eval-sims 128 --eval-batch 16 \
   --eval-mate-nodes 5000 --eval-probe-depth 3 --eval-probe-nodes 2000 \
@@ -465,21 +525,24 @@ etc.) are rejected before launching.
   --train-steps 100 --train-batch 256 --max-positions 500000 \
   --pretrain-steps 500 --pretrain-batch 256 --pretrain-lr 1e-3 \
   --anchor-puzzle-fraction 0.05 --anchor-policy-weight 1.0 --anchor-value-weight 0.25 \
-  --iterations 50 --ply-cap 1500 --game-plies 256 \
+  --iterations 50 --ply-cap 1500 --game-plies 256 --value-game-cap 100 \
   --start-d0 8 --start-d-max 256 --start-ramp-iters 50 --init-start-prob 0.1 \
   --start-source-weights safe=0.5,attack=0.1,selfplay=0.25,puzzle=0.1,near_miss=0.05,uniform=0.0
 ```
 
 ### 5.8 Outputs produced by `az/measure_experiment.py`
 
-Under `<exp-dir>/summary/`:
+Under `<exp-dir>/summary/` (or `<out-dir>/summary/` when `--out-dir DIR` is
+given, with probe caches under `<out-dir>/probes/` and zero writes inside
+`--exp-dir`):
 
 - `summary.json` — full structured report (experiment metadata, separate archive
   and puzzle generation times, frozen opponent weight hash, primary `safe_probe`
-  + `eval_probe`, raw-net puzzle metrics, per-seed accounting with pretraining
-  cost charged to every pretrained run, aggregate mean/std/SEM, paired
-  differences including `(D - C) - (B - A)`, self-play stats, vs-random and
-  held-out-start strength matches)
+  + `eval_probe` including both `safe_probe_auc_all_pairs` and legacy
+  `safe_probe_auc_all`, raw-net puzzle metrics, per-seed accounting with
+  pretraining cost charged to every pretrained run, aggregate mean/std/SEM,
+  paired differences including `(D - C) - (B - A)`, self-play stats, vs-random
+  and held-out-start strength matches)
 - `runs_per_seed.csv` — per-seed accounting (games, plies, self-play +
   pretraining updates and elapsed time, W/D/L, truncation rate, decisive
   games/hour, archive/puzzle/weight hashes)
@@ -487,8 +550,15 @@ Under `<exp-dir>/summary/`:
   shares, truncation rate, mean/median plies, start-STM win split, frontier `D`
 - `selfplay_by_source_distance.csv` — per-run breakdown by `(start_mode, source, distance)`
 - `selfplay_pooled_by_source_distance.csv` — pooled breakdown across runs
-- `safe_probe.csv` — primary held-out `safe`-mate distance probe (per distance and `all`, including iter 0)
+- `safe_probe.csv` — primary held-out `safe`-mate distance probe per distance
+  (28 distances in 14 odd/even pairs + `all`, including iter 0 and `mean_p_win`)
+- `safe_probe_pairs.csv` — paired odd/even metrics (`pair`, `n_pos`, `n_neg`,
+  `auc`, `ce`, `ce_pos`, `ce_neg`, `mean_p_win_pos`, `mean_p_win_neg`,
+  `n_games_paired`, `paired_acc`) plus unweighted `all_pairs` mean
 - `eval_probe.csv` — second distance probe from pooled decisive evaluation games
+  (per distance + `all`, with `mean_p_win`)
+- `eval_probe_pairs.csv` — paired odd/even metrics + `all_pairs` for the
+  evaluation probe
 - `puzzle_metrics.csv` — raw-network (no search) held-out puzzle WDL loss,
   policy top-1, policy mass, masked share, and near-miss `mean P(win)` at every
   checkpoint including iteration 0
@@ -500,7 +570,8 @@ Under `<exp-dir>/summary/`:
   base model) for `solver=off` (primary) and `solver=on`
 - `paired_differences.csv` — paired deltas (`B - A`, `D - C`, `C - A`, `D - B`,
   2×2 interaction `(D - C) - (B - A)`, `D - D-visited`, `D - D-initial`, plus
-  Session 1 comparisons) with multi-seed std/SEM when available
+  Session 1 comparisons) with both `safe_probe_auc_all_pairs` and
+  `safe_probe_auc_all`, and multi-seed std/SEM when available
 
 ---
 
