@@ -148,6 +148,9 @@ def main():
                     help="share of the sampling weight proportional to policy surprise (0 = uniform)")
     ap.add_argument("--value-fraction", type=float, default=1.0,
                     help="value loss on this random share of each batch's self-play rows")
+    ap.add_argument("--value-game-cap", type=int, default=0,
+                    help="cap each self-play game's total value-loss weight at N rows via "
+                         "min(1, N / n) per positive-mask row (0 = off; puzzle rows keep 1)")
     ap.add_argument("--puzzle-dirs", nargs="*", default=[],
                     help="puzzle records (az/make_puzzles.py) mixed into every batch")
     ap.add_argument("--puzzle-fraction", type=float, default=0.0,
@@ -182,6 +185,8 @@ def main():
     a = ap.parse_args()
     if not 0 <= a.value_fraction <= 1:
         ap.error("--value-fraction must be in [0, 1]")
+    if a.value_game_cap < 0:
+        ap.error("--value-game-cap must be nonnegative")
     if a.material_weight < 0 or a.material_horizon <= 0 or a.material_scale <= 0:
         ap.error("--material-weight must be >= 0, horizon and scale positive")
     if a.fate_weight < 0 or a.fate_horizon <= 0 or a.opponent_weight < 0 or not 0 <= a.surprise_weight <= 1:
@@ -295,7 +300,11 @@ def main():
         return 1
     wdl_targets = buf.value_targets(a.value_target, a.lam, a.td_horizon)
     wdl_mask = buf.value_mask(a.value_target, mask_truncated=a.mask_truncated)
+    wdl_weight, vcap_stats = buf.value_game_weights(wdl_mask, cap=a.value_game_cap)
     n_unmasked = int((wdl_mask > 0).sum())
+    print(f"[train] value-game-cap {vcap_stats['cap']}: "
+          f"{vcap_stats['capped_games']}/{vcap_stats['total_games']} games capped, "
+          f"kept {100.0 * vcap_stats['kept_share']:.1f}% of value weight", flush=True)
     if a.value_target == "td-lambda":
         valid = wdl_mask > 0
         mean_wdl = np.round(wdl_targets[valid].mean(0), 3) if valid.any() else np.zeros(3)
@@ -366,7 +375,7 @@ def main():
         planes = M.unpack_batch_device(packed.tobytes(), prog, device)
         target_v = torch.from_numpy(tv).to(device)
         row_vmask = np.ones(a.batch, dtype=np.float32)
-        row_vmask[:n_game] = wdl_mask[idx]
+        row_vmask[:n_game] = wdl_weight[idx]
         vrows = torch.from_numpy(
             value_rows(rng, n_game, a.batch, a.value_fraction) * row_vmask
         ).to(device)

@@ -202,6 +202,8 @@ def main():
                     help="passthrough to train.py")
     ap.add_argument("--value-fraction", type=float, default=1.0,
                     help="passthrough to train.py: value loss on this share of rows")
+    ap.add_argument("--value-game-cap", type=int, default=0,
+                    help="passthrough to train.py: per-game value-loss weight cap N (0 = off)")
     ap.add_argument("--puzzle-dirs", nargs="*", default=[],
                     help="passthrough to train.py: proven puzzle train dirs for batch anchor")
     ap.add_argument("--puzzle-fraction", type=float, default=0.0,
@@ -300,6 +302,8 @@ def main():
         ap.error("--puzzle-policy-weight must be nonnegative")
     if a.puzzle_value_weight is not None and a.puzzle_value_weight < 0.0:
         ap.error("--puzzle-value-weight must be nonnegative")
+    if a.value_game_cap < 0:
+        ap.error("--value-game-cap must be nonnegative")
     a.az = str(Path(a.az).resolve())
     engine = ([a.az] + (["--promotion", a.promotion] if a.promotion else [])
               + (["--ply-cap", str(a.ply_cap)] if a.ply_cap != 1500 else []))
@@ -623,6 +627,7 @@ def main():
                    "--cap-score-max", str(a.cap_score_max),
                    "--cap-score-scale", str(a.cap_score_scale),
                    "--value-fraction", str(a.value_fraction),
+                   "--value-game-cap", str(a.value_game_cap),
                    "--material-weight", str(a.material_weight),
                    "--material-horizon", str(a.material_horizon)]
             if a.short_term_weight > 0:

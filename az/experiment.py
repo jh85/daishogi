@@ -192,6 +192,7 @@ COMPATIBILITY_KEYS = (
     "puzzle_fraction",
     "puzzle_policy_weight",
     "puzzle_value_weight",
+    "value_game_cap",
 )
 
 
@@ -430,6 +431,7 @@ def resolve_run_spec(
         "short_term_weight": 0.0,
         "soft_policy_weight": 0.0,
         "value_fraction": 1.0,
+        "value_game_cap": int(a.value_game_cap),
         "sample_fraction": 1.0,
         "puzzle_fraction": puzzle_fraction,
         "puzzle_policy_weight": float(a.anchor_policy_weight),
@@ -512,6 +514,7 @@ def build_run_loop_command(spec: dict, python_bin: str, az_bin: str, resume: boo
         "--short-term-weight", "0",
         "--soft-policy-weight", "0",
         "--value-fraction", "1.0",
+        "--value-game-cap", str(spec["value_game_cap"]),
         "--sample-fraction", "1.0",
         "--value-target", spec["value_target"],
         "--lam", str(spec["lam"]),
@@ -576,6 +579,8 @@ def check_resume_compatibility(existing_manifest: dict, new_spec: dict) -> None:
     for k in COMPATIBILITY_KEYS:
         old_v = prev.get(k)
         new_v = new_spec.get(k)
+        if k == "value_game_cap" and old_v is None:
+            old_v = 0
         if old_v != new_v:
             diffs.append(f"  {k}: existing={old_v!r} vs requested={new_v!r}")
     if diffs:
@@ -840,6 +845,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--eval-tcp-nodelay", action="store_true", default=True)
     ap.add_argument("--train-steps", type=int, default=None)
     ap.add_argument("--train-batch", type=int, default=None)
+    ap.add_argument("--value-game-cap", type=int, default=0,
+                    help="per-game value-loss weight cap N passed to train.py (0 = off)")
     ap.add_argument("--max-positions", type=int, default=None)
     ap.add_argument("--skip-plies", type=int, default=None)
     ap.add_argument("--iterations", type=int, default=None)
@@ -869,6 +876,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap = build_arg_parser()
     a = ap.parse_args(argv)
     apply_smoke_defaults(a)
+    if a.value_game_cap < 0:
+        ap.error("--value-game-cap must be nonnegative")
     if a.cpu:
         a.amp = "off"
     presets = select_presets(a.runs)

@@ -369,6 +369,7 @@ class Buffer:
         self.truncated = []   # bool: True for non-puzzle rows from truncated games
         self.td_wdl = []      # (3,) float32 frozen TD(lambda) target when td_lambda is set
         self.td_mask = []     # float32 value-loss mask for td-lambda (0 at T-1 of truncated net)
+        self.game_idx = []    # int64 per-row source file index (for per-game value capping)
         no_fate = np.zeros((M.BOARD + 7) // 8, dtype=np.uint8)
         armies = {}
         self.cap_score_max = cap_score_max
@@ -381,7 +382,7 @@ class Buffer:
         # Read newest first and stop at the window rather than decoding the
         # entire history only to throw most of it away.
         files.sort(key=lambda p: (p.stat().st_mtime_ns, str(p)), reverse=True)
-        for f in files:
+        for file_gid, f in enumerate(files):
             try:
                 rec = json.loads(f.read_text())
             except (json.JSONDecodeError, OSError):
@@ -478,6 +479,7 @@ class Buffer:
                 self.opp.append(opponent_reply(rec["moves"], smp["ply"] - start_ply, smp.get("stm", 0))
                                 if opponent and "moves" in rec else -1)
                 self.surprise.append(kl[k] if kl is not None else np.nan)
+                self.game_idx.append(file_gid)
                 if len(self.packed) >= max_positions:
                     break
             if len(self.packed) >= max_positions:
@@ -485,9 +487,10 @@ class Buffer:
         for lst in (self.packed, self.progress, self.pol_idx, self.pol_p, self.pol_mask,
                     self.z, self.rootq, self.a0gb, self.cap_t, self.wdl, self.mat_t,
                     self.st_t, self.fate_occ, self.fate_cap, self.opp, self.surprise,
-                    self.truncated, self.td_wdl, self.td_mask):
+                    self.truncated, self.td_wdl, self.td_mask, self.game_idx):
             lst.reverse()
         self.pol_mask = np.asarray(self.pol_mask, dtype=np.float32)
+        self.game_idx = np.asarray(self.game_idx, dtype=np.int64)
         self.progress = np.asarray(self.progress, dtype=np.float16)
         self.z = np.asarray(self.z, dtype=np.float32)
         self.rootq = np.asarray(self.rootq, dtype=np.float32)
@@ -618,6 +621,61 @@ class Buffer:
             mask[explicit] = 1.0
             return mask
         return np.ones(n, dtype=np.float32)
+
+    def value_game_weights(self, wdl_mask, cap=0):
+        """Apply per-game value-loss cap `cap` (0 = off) to `wdl_mask`.
+
+        For each self-play game in the buffer, let `n` be the number of its
+        non-puzzle rows with `wdl_mask > 0`. Each of those rows gets its
+        value-loss weight multiplied by `min(1, cap / n)`. Puzzle rows
+        (explicit WDL) keep weight 1.0; masked rows (`wdl_mask == 0`) stay 0.
+
+        Returns `(weights (N,) float32, stats dict)`.
+        """
+        if cap < 0:
+            raise ValueError(f"value_game_cap must be >= 0, got {cap!r}")
+        mask = np.asarray(wdl_mask, dtype=np.float32)
+        n_rows = len(mask)
+        if n_rows == 0:
+            return mask.copy(), {
+                "cap": int(cap), "total_games": 0, "capped_games": 0,
+                "raw_weight_sum": 0.0, "kept_weight_sum": 0.0, "kept_share": 1.0,
+            }
+        explicit = ~np.isnan(self.wdl[:, 0])
+        sp_active = (~explicit) & (mask > 0.0)
+        gids = self.game_idx
+        active_gids = gids[sp_active]
+        raw_sum = float(mask.astype(np.float64).sum())
+        if len(active_gids) == 0:
+            return mask.copy(), {
+                "cap": int(cap), "total_games": 0, "capped_games": 0,
+                "raw_weight_sum": raw_sum, "kept_weight_sum": raw_sum,
+                "kept_share": 1.0,
+            }
+        uniq_g, inv, counts = np.unique(active_gids, return_inverse=True, return_counts=True)
+        total_games = int(len(uniq_g))
+        if cap == 0:
+            return mask.copy(), {
+                "cap": 0, "total_games": total_games, "capped_games": 0,
+                "raw_weight_sum": raw_sum, "kept_weight_sum": raw_sum,
+                "kept_share": 1.0,
+            }
+        scale_per_game = np.minimum(1.0, float(cap) / counts.astype(np.float64))
+        capped_games = int(np.sum(counts > cap))
+        out = mask.astype(np.float64, copy=True)
+        out[sp_active] *= scale_per_game[inv]
+        # Explicit WDL (puzzle) rows unconditionally keep their weight (1.0)
+        out[explicit] = mask[explicit].astype(np.float64)
+        kept_sum = float(out.sum())
+        kept_share = (kept_sum / raw_sum) if raw_sum > 0.0 else 1.0
+        return out.astype(np.float32), {
+            "cap": int(cap),
+            "total_games": total_games,
+            "capped_games": int(capped_games),
+            "raw_weight_sum": raw_sum,
+            "kept_weight_sum": kept_sum,
+            "kept_share": kept_share,
+        }
 
     def batch(self, idx):
         """-> packed planes, progress, sparse policy targets."""
